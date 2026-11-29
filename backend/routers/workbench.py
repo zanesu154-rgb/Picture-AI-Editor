@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -20,6 +20,7 @@ from backend.ai.prompt_builder import (
 from backend.ai.script_runner import execute_localization_script, extract_python_code
 from backend.config import FONTS_DIR, PROJECTS_DIR
 from backend.db import get_conn, now_ts, parse_json_col, row_to_dict
+from backend.pixel_toolkit.auditor import audit_custom_uv_slices, make_diff_image
 from backend.routers.settings import get_active_llm_profile
 from backend.routers.skills import get_enabled_skills
 
@@ -412,3 +413,58 @@ def rollback_version(project_id: str, texture_id: str, version_id: str):
         )
         conn.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (ts, project_id))
     return {"active_version_id": version_id, "version": _serialize_version(row)}
+
+
+@router.post("/save-pixel-edit")
+async def save_pixel_edit(
+    project_id: str,
+    texture_id: str,
+    file: UploadFile = File(...),
+    summary: str = Form("像素画笔手动微调"),
+):
+    """Save a user's direct pixel brush/eraser edit as a new immutable version snapshot."""
+    proj, tex = _load_project_and_texture(project_id, texture_id)
+    orig_path = Path(proj["root_dir"]) / tex["rel_path"]
+    uv_slices = _effective_uv_slices(tex)
+
+    # Carry over current active version's script so the script tab stays intact
+    prev_script = ""
+    if tex.get("active_version_id"):
+        with get_conn() as conn:
+            prev_ver = row_to_dict(
+                conn.execute("SELECT script_path FROM texture_versions WHERE id = ?", (tex["active_version_id"],)).fetchone()
+            )
+        if prev_ver and Path(prev_ver["script_path"]).exists():
+            prev_script = Path(prev_ver["script_path"]).read_text(encoding="utf-8", errors="replace")
+
+    v_num = _next_version_num(texture_id)
+    v_id = uuid.uuid4().hex[:10]
+    v_dir = PROJECTS_DIR / project_id / "versions" / texture_id / f"v{v_num}_{v_id}"
+    v_dir.mkdir(parents=True, exist_ok=True)
+    script_path = v_dir / "render.py"
+    out_png = v_dir / "output.png"
+    diff_png = v_dir / "diff.png"
+
+    script_path.write_text(prev_script, encoding="utf-8")
+    raw_bytes = await file.read()
+    out_png.write_bytes(raw_bytes)
+
+    diff_stats = make_diff_image(orig_path, out_png, diff_png)
+    audit_issues = audit_custom_uv_slices(orig_path, out_png, uv_slices)
+
+    version = _save_version_snapshot(
+        project_id=project_id,
+        texture_id=texture_id,
+        version_id=v_id,
+        version_num=v_num,
+        mode="pixel_edit",
+        prompt_summary=summary.strip() or "像素画笔手动微调",
+        annotations=[],
+        script_path=script_path,
+        output_png_path=out_png,
+        diff_png_path=diff_png,
+        stdout_log="",
+        audit_issues=audit_issues,
+    )
+    return {"ok": True, "version": version, "diff_stats": diff_stats}
+

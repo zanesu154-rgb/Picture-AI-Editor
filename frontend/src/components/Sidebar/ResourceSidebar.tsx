@@ -40,9 +40,12 @@ export function ResourceSidebar({
   visionTriageBusy,
 }: Props) {
   const [tab, setTab] = useState<SideTab>('textures');
-  const [filter, setFilter] = useState<TriageFilter>('all');
+  const [filter, setFilter] = useState<TriageFilter>(() =>
+    project.textures.some((t) => t.triage_level === 'must_localize') ? 'must_localize' : 'all'
+  );
   const [query, setQuery] = useState('');
   const [langQuery, setLangQuery] = useState('');
+  const [visibleCount, setVisibleCount] = useState(60);
 
   // Manual UV grid state
   const [sliceH, setSliceH] = useState(64);
@@ -78,6 +81,11 @@ export function ResourceSidebar({
       return true;
     });
   }, [project.textures, filter, query]);
+
+  const visibleTextures = useMemo(
+    () => filteredTextures.slice(0, visibleCount),
+    [filteredTextures, visibleCount]
+  );
 
   const filteredLang = useMemo(() => {
     const q = langQuery.trim().toLowerCase();
@@ -176,7 +184,10 @@ export function ResourceSidebar({
               <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
               <input
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  setVisibleCount(60);
+                }}
                 placeholder="搜索贴图路径或分类依据..."
                 className="w-full rounded-md border border-slate-800 bg-[#0d1017] py-1.5 pl-8 pr-2.5 text-xs text-slate-200 outline-none focus:border-amber-500/70"
               />
@@ -185,16 +196,19 @@ export function ResourceSidebar({
             <div className="flex flex-wrap gap-1 text-[11px]">
               {(
                 [
-                  ['all', `全部 ${counts.all}`],
                   ['must_localize', `🔴 建议 ${counts.must_localize}`],
                   ['review_needed', `🟡 待定 ${counts.review_needed}`],
-                  ['skip_suggested', `⚪ 跳过 ${counts.skip_suggested}`],
                   ['localized', `✅ 已汉化 ${counts.localized}`],
+                  ['skip_suggested', `⚪ 跳过 ${counts.skip_suggested}`],
+                  ['all', `全部 ${counts.all}`],
                 ] as const
               ).map(([k, label]) => (
                 <button
                   key={k}
-                  onClick={() => setFilter(k)}
+                  onClick={() => {
+                    setFilter(k);
+                    setVisibleCount(60);
+                  }}
                   className={`rounded px-2 py-0.5 transition ${
                     filter === k
                       ? 'bg-amber-500/20 font-medium text-amber-300'
@@ -222,8 +236,16 @@ export function ResourceSidebar({
             )}
           </div>
 
-          <div className="flex-1 space-y-1.5 overflow-y-auto p-2">
-            {filteredTextures.map((tex) => {
+          <div
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              if (el.scrollTop + el.clientHeight >= el.scrollHeight - 160 && visibleCount < filteredTextures.length) {
+                setVisibleCount((c) => c + 60);
+              }
+            }}
+            className="flex-1 space-y-1.5 overflow-y-auto p-2"
+          >
+            {visibleTextures.map((tex) => {
               const eff = effectiveLevel(tex);
               const isSelected = selectedTexture?.id === tex.id;
               const uvCount = tex.manual_uv.length || tex.uv_slices.length;
@@ -240,10 +262,11 @@ export function ResourceSidebar({
                   <div className="flex items-start gap-2.5">
                     <div className="checker-bg flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded border border-slate-700/80">
                       <img
-                        src={api.originalImageUrl(project.id, tex.id)}
+                        src={api.thumbImageUrl(project.id, tex.id)}
                         alt={tex.pack_rel_path}
                         className="pixelated max-h-full max-w-full object-contain"
                         loading="lazy"
+                        decoding="async"
                       />
                     </div>
                     <div className="min-w-0 flex-1">
@@ -319,6 +342,14 @@ export function ResourceSidebar({
                 </div>
               );
             })}
+            {visibleCount < filteredTextures.length && (
+              <button
+                onClick={() => setVisibleCount((c) => c + 60)}
+                className="w-full rounded-md border border-slate-800 bg-[#171b26] py-2 text-center text-xs text-slate-400 hover:border-slate-700 hover:text-amber-300"
+              >
+                加载更多（还有 {filteredTextures.length - visibleCount} 张）
+              </button>
+            )}
           </div>
         </>
       )}

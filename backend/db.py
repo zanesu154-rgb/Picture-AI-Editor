@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS texture_items (
     user_decision TEXT NOT NULL DEFAULT 'auto',  -- 'auto' | 'include' | 'skip'
     uv_slices_json TEXT NOT NULL DEFAULT '[]',
     manual_uv_json TEXT NOT NULL DEFAULT '[]',
+    backdrop_texture_id TEXT,
     active_version_id TEXT,
     updated_at REAL NOT NULL,
     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
@@ -66,7 +67,7 @@ CREATE TABLE IF NOT EXISTS texture_versions (
     texture_id TEXT NOT NULL,
     project_id TEXT NOT NULL,
     version_num INTEGER NOT NULL,
-    mode TEXT NOT NULL,               -- 'initial' | 'refine' | 'manual_script' | 'rollback'
+    mode TEXT NOT NULL,               -- 'initial' | 'refine' | 'manual_script' | 'pixel_edit' | 'rollback'
     prompt_summary TEXT NOT NULL DEFAULT '',
     annotations_json TEXT NOT NULL DEFAULT '[]',
     script_path TEXT NOT NULL,
@@ -84,6 +85,10 @@ def init_db() -> None:
     ensure_dirs()
     with get_conn() as conn:
         conn.executescript(SCHEMA_SQL)
+        # Lightweight migration for existing databases
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(texture_items)").fetchall()}
+        if "backdrop_texture_id" not in cols:
+            conn.execute("ALTER TABLE texture_items ADD COLUMN backdrop_texture_id TEXT")
 
 
 @contextmanager

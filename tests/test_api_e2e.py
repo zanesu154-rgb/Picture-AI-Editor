@@ -76,9 +76,19 @@ save_image(out_img, os.environ["OUTPUT_PNG"])
             assert res["ok"] is True, res
             vid = res["version"]["id"]
 
-            # 6. Verify version image & diff image endpoints
+            # 6. Verify thumbnail, version image & diff image endpoints
+            assert client.get(f"/api/projects/{pid}/textures/{tid}/thumb.png").status_code == 200
             assert client.get(f"/api/projects/{pid}/textures/{tid}/versions/{vid}/image.png").status_code == 200
             assert client.get(f"/api/projects/{pid}/textures/{tid}/versions/{vid}/diff.png").status_code == 200
+
+            # 6b. Verify pixel brush save-pixel-edit endpoint
+            pe = client.post(
+                f"/api/projects/{pid}/textures/{tid}/save-pixel-edit",
+                files={"file": ("edited.png", img_bytes.getvalue(), "image/png")},
+                data={"summary": "画笔微调测试"},
+            )
+            assert pe.status_code == 200, pe.text
+            assert pe.json()["version"]["mode"] == "pixel_edit"
 
             # 7. Verify export endpoint (.mcaddon & override .mcpack)
             exp = client.get(f"/api/projects/{pid}/export?mode=override_mcpack")

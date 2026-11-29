@@ -265,7 +265,13 @@ export function WorkbenchPanel({
                   <div className="flex items-center gap-1.5">
                     <span className="font-mono font-semibold text-slate-100">v{v.version_num}</span>
                     <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-amber-300">
-                      {v.mode === 'initial' ? '初次生成' : v.mode === 'refine' ? '批注返修' : '脚本直跑'}
+                      {v.mode === 'initial'
+                        ? '初次生成'
+                        : v.mode === 'refine'
+                          ? '批注返修'
+                          : v.mode === 'pixel_edit'
+                            ? '画笔微调'
+                            : '脚本直跑'}
                     </span>
                     {isCurrent && (
                       <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">

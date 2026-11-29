@@ -53,11 +53,24 @@ def ensure_backend_env() -> Path:
     return py
 
 
+def _frontend_needs_build() -> bool:
+    dist_index = FRONTEND_DIR / "dist" / "index.html"
+    if not dist_index.exists():
+        return True
+    dist_mtime = dist_index.stat().st_mtime
+    src_dir = FRONTEND_DIR / "src"
+    if src_dir.exists():
+        for p in src_dir.rglob("*"):
+            if p.is_file() and p.stat().st_mtime > dist_mtime:
+                return True
+    return False
+
+
 def ensure_frontend_built(npm_cmd: str, dev_mode: bool) -> None:
     if not (FRONTEND_DIR / "node_modules").exists():
         print("[setup] Installing frontend dependencies (npm install)...")
         subprocess.run([npm_cmd, "install"], cwd=str(FRONTEND_DIR), check=True)
-    if not dev_mode and not (FRONTEND_DIR / "dist" / "index.html").exists():
+    if not dev_mode and _frontend_needs_build():
         print("[setup] Building React frontend (npm run build)...")
         subprocess.run([npm_cmd, "run", "build"], cwd=str(FRONTEND_DIR), check=True)
 

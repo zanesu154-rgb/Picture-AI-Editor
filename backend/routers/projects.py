@@ -84,8 +84,8 @@ def _persist_project(
                 INSERT INTO texture_items
                 (id, project_id, rel_path, pack_rel_path, width, height, source_kind,
                  triage_level, triage_score, triage_reason, user_decision,
-                 uv_slices_json, manual_uv_json, active_version_id, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'auto', ?, '[]', NULL, ?)
+                 uv_slices_json, manual_uv_json, backdrop_texture_id, active_version_id, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'auto', ?, '[]', ?, NULL, ?)
                 """,
                 (
                     tex.id,
@@ -99,6 +99,7 @@ def _persist_project(
                     tex.triage_score,
                     tex.triage_reason,
                     json.dumps(tex.uv_slices, ensure_ascii=False),
+                    tex.backdrop_texture_id,
                     ts,
                 ),
             )
@@ -345,7 +346,38 @@ def get_original_texture(project_id: str, texture_id: str):
     path = Path(proj["root_dir"]) / tex["rel_path"]
     if not path.exists():
         raise HTTPException(status_code=404, detail="原始贴图文件丢失")
-    return FileResponse(path, media_type="image/png")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/{project_id}/textures/{texture_id}/thumb.png")
+def get_texture_thumbnail(project_id: str, texture_id: str):
+    """Serve a cached 64x64 pixelated thumbnail so large packs (1000+ PNGs) load instantaneously."""
+    thumb_path = PROJECTS_DIR / project_id / "thumbs" / f"{texture_id}.png"
+    if thumb_path.exists():
+        return FileResponse(thumb_path, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+    with get_conn() as conn:
+        proj = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        tex = row_to_dict(
+            conn.execute(
+                "SELECT * FROM texture_items WHERE id = ? AND project_id = ?", (texture_id, project_id)
+            ).fetchone()
+        )
+    if not proj or not tex:
+        raise HTTPException(status_code=404, detail="贴图不存在")
+    src_path = Path(proj["root_dir"]) / tex["rel_path"]
+    if not src_path.exists():
+        raise HTTPException(status_code=404, detail="原始贴图文件丢失")
+
+    from PIL import Image
+
+    thumb_path.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(src_path) as im:
+        t = im.convert("RGBA")
+        t.thumbnail((64, 64), Image.Resampling.NEAREST)
+        t.save(thumb_path, format="PNG", optimize=True)
+
+    return FileResponse(thumb_path, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @router.get("/{project_id}/export")

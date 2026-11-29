@@ -66,6 +66,7 @@ export interface TextureItem {
   user_decision: 'auto' | 'include' | 'skip';
   uv_slices: UvSlice[];
   manual_uv: UvSlice[];
+  backdrop_texture_id?: string | null;
   active_version_id: string | null;
 }
 
@@ -102,7 +103,7 @@ export interface TextureVersion {
   texture_id: string;
   project_id: string;
   version_num: number;
-  mode: 'initial' | 'refine' | 'manual_script' | 'rollback';
+  mode: 'initial' | 'refine' | 'manual_script' | 'pixel_edit' | 'rollback';
   prompt_summary: string;
   annotations: { x: number; y: number; w: number; h: number; comment: string }[];
   script_code: string;
@@ -218,6 +219,8 @@ export const api = {
     ),
   originalImageUrl: (projectId: string, textureId: string) =>
     `/api/projects/${projectId}/textures/${textureId}/original.png`,
+  thumbImageUrl: (projectId: string, textureId: string) =>
+    `/api/projects/${projectId}/textures/${textureId}/thumb.png`,
   exportUrl: (projectId: string, mode: 'full_mcaddon' | 'full_zip' | 'override_mcpack') =>
     `/api/projects/${projectId}/export?mode=${mode}`,
 
@@ -279,6 +282,15 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ script_code, summary }),
     }),
+  savePixelEdit: (projectId: string, textureId: string, pngBlob: Blob, summary = '像素画笔手动微调') => {
+    const fd = new FormData();
+    fd.append('file', pngBlob, 'edited.png');
+    fd.append('summary', summary);
+    return req<{ ok: boolean; version: TextureVersion }>(
+      `/api/projects/${projectId}/textures/${textureId}/save-pixel-edit`,
+      { method: 'POST', body: fd }
+    );
+  },
   rollback: (projectId: string, textureId: string, versionId: string) =>
     req<{ active_version_id: string; version: TextureVersion }>(
       `/api/projects/${projectId}/textures/${textureId}/rollback/${versionId}`,

@@ -189,6 +189,14 @@ export default function App() {
     }
   };
 
+  const handleSavePixelEdit = async (pngBlob: Blob) => {
+    if (!project || !selectedTexture) return;
+    const res = await api.savePixelEdit(project.id, selectedTexture.id, pngBlob);
+    await openProject(project.id, selectedTexture.id);
+    await loadVersions(project.id, selectedTexture.id);
+    notify(`像素画笔微调已保存为 v${res.version.version_num}`);
+  };
+
   const handleRollback = async (versionId: string) => {
     if (!project || !selectedTexture) return;
     const res = await api.rollback(project.id, selectedTexture.id, versionId);
@@ -346,10 +354,12 @@ export default function App() {
           <PreviewCanvas
             projectId={project.id}
             texture={selectedTexture}
+            allTextures={project.textures}
             activeVersion={activeVersion}
             annotations={annotations}
             onAddAnnotation={(ann) => setAnnotations((prev) => [...prev, ann])}
             onRemoveAnnotation={(id) => setAnnotations((prev) => prev.filter((a) => a.id !== id))}
+            onSavePixelEdit={handleSavePixelEdit}
           />
           <WorkbenchPanel
             texture={selectedTexture}

@@ -15,6 +15,7 @@ from typing import Any
 
 from PIL import Image
 
+from backend.mcbe.geo_resolver import GeoTextureInfo, build_geo_uv_slices, resolve_geo_textures
 from backend.mcbe.jsonc import parse_jsonc
 from backend.mcbe.lang_parser import LangEntry, scan_lang_files
 from backend.mcbe.triage import EntityTextureRef, scan_entity_textures, triage_texture
@@ -33,6 +34,7 @@ class ScannedTexture:
     triage_score: float
     triage_reason: str
     uv_slices: list[dict[str, Any]] = field(default_factory=list)
+    backdrop_texture_id: str | None = None
 
 
 @dataclass
@@ -128,6 +130,20 @@ def _lookup_entity_refs(
     return None
 
 
+def _lookup_geo_info(
+    pack_rel_path: str,
+    geo_infos: dict[str, GeoTextureInfo],
+) -> GeoTextureInfo | None:
+    stem = pack_rel_path[:-4] if pack_rel_path.lower().endswith(".png") else pack_rel_path
+    if stem in geo_infos:
+        return geo_infos[stem]
+    low = stem.lower()
+    for k, v in geo_infos.items():
+        if k.lower() == low or low.endswith("/" + k.lower()):
+            return v
+    return None
+
+
 def _has_nineslice_sidecar(png_path: Path) -> bool:
     sidecar = png_path.with_suffix(".json")
     if not sidecar.exists():
@@ -142,19 +158,21 @@ def scan_pack_directory(
     root_dir: Path,
     nested_archives: list[dict[str, str]] | None = None,
 ) -> PackScanResult:
-    """Scan an unpacked MCBE addon directory for textures, UV slices, entity books, and .lang entries."""
+    """Scan an unpacked MCBE addon directory for textures, UV slices, entity/attachable books, and .lang entries."""
     ui_usages, diagnostics = resolve_ui_textures(root_dir)
     entity_refs = scan_entity_textures(root_dir)
+    geo_infos, geo_boxes = resolve_geo_textures(root_dir)
     lang_entries = scan_lang_files(root_dir)
 
     textures: list[ScannedTexture] = []
     counts = {"total": 0, "must_localize": 0, "review_needed": 0, "skip_suggested": 0}
+    backdrop_ref_by_tid: dict[str, str] = {}
+    stem_to_tid: dict[str, str] = {}
 
     for png_path in sorted(root_dir.rglob("*.png")):
         if not png_path.is_file():
             continue
         rel_posix = png_path.relative_to(root_dir).as_posix()
-        # Skip pack_icon.png at pack root unless referenced
         pack_rel = _extract_pack_rel_path(rel_posix)
 
         try:
@@ -162,6 +180,7 @@ def scan_pack_directory(
                 w, h = img.size
                 ui_usage = _lookup_usage(pack_rel, ui_usages)
                 ent_refs = _lookup_entity_refs(pack_rel, entity_refs)
+                geo_info = _lookup_geo_info(pack_rel, geo_infos)
                 has_nine = _has_nineslice_sidecar(png_path)
                 triage = triage_texture(pack_rel, img, ui_usage, ent_refs, has_nine)
         except Exception as exc:
@@ -169,24 +188,58 @@ def scan_pack_directory(
             continue
 
         slices = [s.to_dict() for s in ui_usage.slices] if ui_usage else []
+        source_kind = triage.source_kind
+        triage_level = triage.triage_level
+        triage_score = triage.score
+        triage_reason = triage.reason
+
+        if geo_info and geo_info.is_attachable_guidebook:
+            source_kind = "entity_model"
+            if not slices and geo_info.geo_ids:
+                g_slices = build_geo_uv_slices(geo_info.geo_ids, geo_boxes, w, h)
+                slices = [s.to_dict() for s in g_slices]
+            if triage_level == "review_needed" and slices:
+                triage_level = "must_localize"
+                triage_score = max(triage_score, 72.0)
+            if "实体图鉴" not in triage_reason and "附着图鉴" not in triage_reason:
+                triage_reason = f"附着图鉴模型 ({next(iter(geo_info.attachable_ids))})；" + triage_reason
+
+        tid = uuid.uuid4().hex[:12]
+        stem = pack_rel[:-4] if pack_rel.lower().endswith(".png") else pack_rel
+        stem_to_tid[stem.lower()] = tid
+        if geo_info and geo_info.backdrop_ref:
+            backdrop_ref_by_tid[tid] = geo_info.backdrop_ref.lower()
+
         textures.append(
             ScannedTexture(
-                id=uuid.uuid4().hex[:12],
+                id=tid,
                 rel_path=rel_posix,
                 pack_rel_path=pack_rel,
                 width=w,
                 height=h,
-                source_kind=triage.source_kind,
-                triage_level=triage.triage_level,
-                triage_score=triage.score,
-                triage_reason=triage.reason,
+                source_kind=source_kind,
+                triage_level=triage_level,
+                triage_score=triage_score,
+                triage_reason=triage_reason,
                 uv_slices=slices,
             )
         )
         counts["total"] += 1
-        counts[triage.triage_level] += 1
+        counts[triage_level] += 1
 
-    # Sort: must_localize first, then review_needed, then skip_suggested; within each by score desc
+    # Link backdrop_texture_id (for transparent text sheets layered over a shared background)
+    for tex in textures:
+        bref = backdrop_ref_by_tid.get(tex.id)
+        if bref and bref in stem_to_tid:
+            tex.backdrop_texture_id = stem_to_tid[bref]
+        else:
+            # Fallback: check for sibling background.png in the same folder
+            parent = tex.pack_rel_path.rsplit("/", 1)[0] if "/" in tex.pack_rel_path else ""
+            if parent and not tex.pack_rel_path.lower().endswith("/background.png"):
+                sib = f"{parent}/background".lower()
+                if sib in stem_to_tid:
+                    tex.backdrop_texture_id = stem_to_tid[sib]
+
     order = {"must_localize": 0, "review_needed": 1, "skip_suggested": 2}
     textures.sort(key=lambda t: (order.get(t.triage_level, 9), -t.triage_score, t.pack_rel_path))
 
