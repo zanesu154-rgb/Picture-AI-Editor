@@ -53,13 +53,13 @@ def ensure_backend_env() -> Path:
     return py
 
 
-def ensure_frontend_built(dev_mode: bool) -> None:
+def ensure_frontend_built(npm_cmd: str, dev_mode: bool) -> None:
     if not (FRONTEND_DIR / "node_modules").exists():
         print("[setup] Installing frontend dependencies (npm install)...")
-        subprocess.run(["npm", "install"], cwd=str(FRONTEND_DIR), check=True)
+        subprocess.run([npm_cmd, "install"], cwd=str(FRONTEND_DIR), check=True)
     if not dev_mode and not (FRONTEND_DIR / "dist" / "index.html").exists():
         print("[setup] Building React frontend (npm run build)...")
-        subprocess.run(["npm", "run", "build"], cwd=str(FRONTEND_DIR), check=True)
+        subprocess.run([npm_cmd, "run", "build"], cwd=str(FRONTEND_DIR), check=True)
 
 
 def main() -> None:
@@ -70,8 +70,11 @@ def main() -> None:
     args = parser.parse_args()
 
     py = ensure_backend_env()
-    if shutil.which("npm"):
-        ensure_frontend_built(args.dev)
+    npm_cmd = shutil.which("npm")
+    if npm_cmd:
+        ensure_frontend_built(npm_cmd, args.dev)
+    elif args.dev:
+        raise RuntimeError("未检测到 npm，请先安装 Node.js 18+ 并将其加入 PATH。")
 
     if args.dev:
         print(f"[start] FastAPI backend -> http://{args.host}:{args.port}")
@@ -80,7 +83,7 @@ def main() -> None:
             [str(py), "-m", "uvicorn", "backend.main:app", "--host", args.host, "--port", str(args.port), "--reload"],
             cwd=str(ROOT),
         )
-        fe = subprocess.Popen(["npm", "run", "dev"], cwd=str(FRONTEND_DIR))
+        fe = subprocess.Popen([npm_cmd, "run", "dev"], cwd=str(FRONTEND_DIR))
         try:
             be.wait()
         except KeyboardInterrupt:
