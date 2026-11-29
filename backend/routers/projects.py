@@ -380,6 +380,32 @@ def get_texture_thumbnail(project_id: str, texture_id: str):
     return FileResponse(thumb_path, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
 
+@router.get("/{project_id}/interactive-guidebook")
+def get_interactive_guidebook(project_id: str):
+    """Return full attachable guidebook runtime bundle for real-time in-game interaction simulation."""
+    from backend.mcbe.interactive_runtime import extract_interactive_guidebook
+
+    with get_conn() as conn:
+        proj = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        tex_rows = conn.execute(
+            "SELECT id, pack_rel_path, width, height, active_version_id FROM texture_items WHERE project_id = ?",
+            (project_id,),
+        ).fetchall()
+
+    tex_lookup: dict[str, dict[str, Any]] = {}
+    for r in tex_rows:
+        d = dict(r)
+        stem = d["pack_rel_path"][:-4] if d["pack_rel_path"].lower().endswith(".png") else d["pack_rel_path"]
+        tex_lookup[stem.lower()] = d
+
+    bundle = extract_interactive_guidebook(Path(proj["root_dir"]), tex_lookup)
+    if not bundle:
+        return {"supported": False, "bundle": None}
+    return {"supported": True, "bundle": bundle}
+
+
 @router.get("/{project_id}/export")
 def export_project(
     project_id: str,

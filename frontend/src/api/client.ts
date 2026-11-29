@@ -126,6 +126,61 @@ export interface TextureVersion {
   created_at: number;
 }
 
+export interface InteractiveGuidebookBundle {
+  identifier: string;
+  textures: Record<
+    string,
+    { id: string; pack_rel_path: string; width: number; height: number; active_version_id: string | null }
+  >;
+  render_controllers: {
+    id: string;
+    condition: string;
+    geometry: string;
+    textures: string[];
+    tex_arrays: Record<string, string[]>;
+    geo_arrays: Record<string, string[]>;
+    part_visibility: Record<string, unknown>[];
+  }[];
+  bone_animations: Record<string, { scale?: unknown; position?: unknown }>;
+  geometries: Record<
+    string,
+    {
+      tw: number;
+      th: number;
+      bones: Record<
+        string,
+        {
+          parent: string | null;
+          px: number;
+          py: number;
+          rz: number;
+          cubes: {
+            ox: number;
+            oy: number;
+            oz: number;
+            sx: number;
+            sy: number;
+            px: number;
+            py: number;
+            rz: number;
+            u: number;
+            v: number;
+            uw: number;
+            vh: number;
+            fx: boolean;
+            fy: boolean;
+          }[];
+        }
+      >;
+    }
+  >;
+  nav: {
+    page_count: number;
+    category_counts: Record<string, number>;
+    entry_counts: Record<string, number>;
+  };
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, init);
   if (!resp.ok) {
@@ -235,6 +290,10 @@ export const api = {
     `/api/projects/${projectId}/textures/${textureId}/original.png`,
   thumbImageUrl: (projectId: string, textureId: string) =>
     `/api/projects/${projectId}/textures/${textureId}/thumb.png`,
+  getInteractiveGuidebook: (projectId: string) =>
+    req<{ supported: boolean; bundle: InteractiveGuidebookBundle | null }>(
+      `/api/projects/${projectId}/interactive-guidebook`
+    ),
   exportUrl: (projectId: string, mode: 'full_mcaddon' | 'full_zip' | 'override_mcpack') =>
     `/api/projects/${projectId}/export?mode=${mode}`,
 

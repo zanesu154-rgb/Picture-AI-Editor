@@ -3,6 +3,7 @@ import {
   BookText,
   Download,
   FolderPlus,
+  Gamepad2,
   KeyRound,
   Package,
   Trash2,
@@ -17,6 +18,7 @@ import {
   TextureItem,
   TextureVersion,
 } from './api/client';
+import { InteractiveSimulator } from './components/InteractiveSimulator/InteractiveSimulator';
 import { FontsModal } from './components/Modals/FontsModal';
 import { ImportModal } from './components/Modals/ImportModal';
 import { SettingsModal } from './components/Modals/SettingsModal';
@@ -46,6 +48,7 @@ export default function App() {
   const [showFonts, setShowFonts] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const [showSimulator, setShowSimulator] = useState(false);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -283,6 +286,14 @@ export default function App() {
 
         {/* Right actions */}
         <div className="flex items-center gap-2 text-xs">
+          {project && (
+            <button
+              onClick={() => setShowSimulator(true)}
+              className="flex items-center gap-1.5 rounded-md border border-purple-500/50 bg-purple-500/20 px-2.5 py-1 font-medium text-purple-200 hover:bg-purple-500/30"
+            >
+              <Gamepad2 className="h-3.5 w-3.5 text-purple-300" /> 游戏内交互模拟
+            </button>
+          )}
           <button
             onClick={() => setShowFonts(true)}
             className="flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
@@ -428,6 +439,14 @@ export default function App() {
           notify(`已导入「${proj.name}」，共扫描 ${proj.textures.length} 张贴图`);
         }}
       />
+      {project && (
+        <InteractiveSimulator
+          open={showSimulator}
+          projectId={project.id}
+          onClose={() => setShowSimulator(false)}
+          onJumpToTexture={(tid) => setSelectedTexId(tid)}
+        />
+      )}
     </div>
   );
 }

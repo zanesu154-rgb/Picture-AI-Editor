@@ -1,0 +1,609 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  CornerDownLeft,
+  ExternalLink,
+  Gamepad2,
+  Loader2,
+  Undo2,
+  X,
+} from 'lucide-react';
+import { api, InteractiveGuidebookBundle } from '../../api/client';
+import { evalMolang, evalPartVisibility, MolangVars } from '../../utils/molang';
+
+interface Props {
+  open: boolean;
+  projectId: string;
+  onClose: () => void;
+  onJumpToTexture: (textureId: string) => void;
+}
+
+const ARRAY_ACCESS_RE = /^(Array\.[\w]+)\[(.+)\]$/;
+
+export function InteractiveSimulator({ open, projectId, onClose, onJumpToTexture }: Props) {
+  const [bundle, setBundle] = useState<InteractiveGuidebookBundle | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  // Live in-game guidebook navigation state (mirrors Bedrock Molang variables!)
+  const [pageIdx, setPageIdx] = useState(1);
+  const [categoryIdx, setCategoryIdx] = useState(0);
+  const [entryIdx, setEntryIdx] = useState(0);
+  const [focusState, setFocusState] = useState(2); // 0=顶部标签, 1=左侧分类, 2=条目列表
+  const [useLocalized, setUseLocalized] = useState(true);
+
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const [imgTick, setImgTick] = useState(0);
+  const [activeTexIds, setActiveTexIds] = useState<{ id: string; path: string; localized: boolean }[]>([]);
+
+  useEffect(() => {
+    if (!open || !projectId) return;
+    setLoading(true);
+    setError('');
+    imgCacheRef.current.clear();
+    api
+      .getInteractiveGuidebook(projectId)
+      .then((res) => {
+        if (!res.supported || !res.bundle) {
+          setError('当前附加包未检测到可交互的 attachable 图鉴模型。');
+          setBundle(null);
+        } else {
+          setBundle(res.bundle);
+          setPageIdx(res.bundle.nav.page_count > 1 ? 1 : 0);
+          setCategoryIdx(0);
+          setEntryIdx(0);
+          setFocusState(2);
+        }
+      })
+      .catch((e) => setError((e as Error).message))
+      .finally(() => setLoading(false));
+  }, [open, projectId]);
+
+  const pageCount = bundle?.nav.page_count || 1;
+  const catCount = Math.max(1, bundle?.nav.category_counts[String(pageIdx)] ?? 1);
+  const entryCount = Math.max(1, bundle?.nav.entry_counts[`${pageIdx}:${categoryIdx}`] ?? 8);
+
+  // Clamp indices when switching page/category
+  useEffect(() => {
+    if (categoryIdx >= catCount) setCategoryIdx(0);
+  }, [pageIdx, catCount, categoryIdx]);
+
+  useEffect(() => {
+    if (entryIdx >= entryCount) setEntryIdx(0);
+  }, [pageIdx, categoryIdx, entryCount, entryIdx]);
+
+  // In-game directional & action handlers (WASD / Arrows / Enter / Back)
+  const moveLeft = useCallback(() => {
+    if (focusState === 0) {
+      setPageIdx((p) => (p - 1 + pageCount) % pageCount);
+      setCategoryIdx(0);
+      setEntryIdx(0);
+    } else {
+      setFocusState((f) => Math.max(0, f - 1));
+    }
+  }, [focusState, pageCount]);
+
+  const moveRight = useCallback(() => {
+    if (focusState === 0) {
+      setPageIdx((p) => (p + 1) % pageCount);
+      setCategoryIdx(0);
+      setEntryIdx(0);
+    } else {
+      setFocusState((f) => Math.min(2, f + 1));
+    }
+  }, [focusState, pageCount]);
+
+  const moveUp = useCallback(() => {
+    if (focusState === 1) {
+      setCategoryIdx((c) => (c - 1 + catCount) % catCount);
+      setEntryIdx(0);
+    } else if (focusState === 2) {
+      setEntryIdx((e) => (e - 1 + entryCount) % entryCount);
+    } else {
+      setFocusState(1);
+    }
+  }, [focusState, catCount, entryCount]);
+
+  const moveDown = useCallback(() => {
+    if (focusState === 0) {
+      setFocusState(1);
+    } else if (focusState === 1) {
+      setCategoryIdx((c) => (c + 1) % catCount);
+      setEntryIdx(0);
+    } else {
+      setEntryIdx((e) => (e + 1) % entryCount);
+    }
+  }, [focusState, catCount, entryCount]);
+
+  const actionEnter = useCallback(() => {
+    setFocusState((f) => Math.min(2, f + 1));
+  }, []);
+
+  const actionBack = useCallback(() => {
+    setFocusState((f) => Math.max(0, f - 1));
+  }, []);
+
+  // Keyboard listener matching Minecraft controls (WASD / Arrows / Space / Enter)
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) {
+        e.preventDefault();
+      }
+      const k = e.key.toLowerCase();
+      if (k === 'arrowleft' || k === 'a') moveLeft();
+      else if (k === 'arrowright' || k === 'd') moveRight();
+      else if (k === 'arrowup' || k === 'w') moveUp();
+      else if (k === 'arrowdown' || k === 's') moveDown();
+      else if (k === 'enter' || k === 'e') actionEnter();
+      else if (k === ' ' || k === 'backspace') actionBack();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, moveLeft, moveRight, moveUp, moveDown, actionEnter, actionBack, onClose]);
+
+  const vars: MolangVars = useMemo(
+    () => ({
+      'v.show_guidebook': 1,
+      'v.show_item': 0,
+      'c.is_first_person': 1,
+      'v.page_idx': pageIdx,
+      'v.category_idx': categoryIdx,
+      'v.entry_idx': entryIdx,
+      'v.focus_state': focusState,
+      'v.category_list_size': catCount,
+      'v.entries_list_size': entryCount,
+      'v.list_title_scale_selected': focusState >= 2 ? 0.25 : 0,
+      'v.list_title_offset_selected': focusState >= 2 ? 0.5 : 0,
+      'v.offset_x': 0,
+      'v.offset_y': 0,
+      'v.scale': 100,
+    }),
+    [pageIdx, categoryIdx, entryIdx, focusState, catCount, entryCount]
+  );
+
+  const loadTextureImage = useCallback(
+    (texKey: string): { img: HTMLImageElement | null; meta: { id: string; path: string; localized: boolean } | null } => {
+      if (!bundle) return { img: null, meta: null };
+      const tInfo = bundle.textures[texKey];
+      if (!tInfo) return { img: null, meta: null };
+      const isLoc = Boolean(useLocalized && tInfo.active_version_id);
+      const url = isLoc
+        ? api.versionImageUrl(projectId, tInfo.id, tInfo.active_version_id!)
+        : api.originalImageUrl(projectId, tInfo.id);
+      const cached = imgCacheRef.current.get(url);
+      if (cached) {
+        return {
+          img: cached.complete && cached.naturalWidth > 0 ? cached : null,
+          meta: { id: tInfo.id, path: tInfo.pack_rel_path, localized: isLoc },
+        };
+      }
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => setImgTick((t) => t + 1);
+      img.src = url;
+      imgCacheRef.current.set(url, img);
+      return {
+        img: img.complete && img.naturalWidth > 0 ? img : null,
+        meta: { id: tInfo.id, path: tInfo.pack_rel_path, localized: isLoc },
+      };
+    },
+    [bundle, projectId, useLocalized]
+  );
+
+  // Real-time composite renderer evaluating render_controllers + part_visibility + bone animations
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !bundle) return;
+    const W = 960;
+    const H = 540;
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.imageSmoothingEnabled = false;
+
+    // 1. In-game purple guidebook backdrop
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, '#3a1650');
+    grad.addColorStop(1, '#29103b');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    const scale = 16;
+    const cx = W / 2;
+    const cy = H / 2;
+
+    const usedTexMap = new Map<string, { id: string; path: string; localized: boolean }>();
+
+    const resolveArrayExpr = (expr: string, arrays: Record<string, string[]>, prefix: string): string => {
+      const m = ARRAY_ACCESS_RE.exec(expr.trim());
+      if (m) {
+        const arr = arrays[m[1]];
+        if (!arr || arr.length === 0) return '';
+        const idx = Math.max(0, Math.min(arr.length - 1, Math.floor(evalMolang(m[2], vars))));
+        return arr[idx] || '';
+      }
+      if (expr.toLowerCase().startsWith(prefix)) {
+        return expr.slice(prefix.length);
+      }
+      return expr;
+    };
+
+    // Helper: compute accumulated bone transform (offsetX, offsetY, visible, scale) via parent chain
+    const evalBoneTransform = (
+      geoBones: Record<string, { parent: string | null; px: number; py: number; rz: number }>,
+      boneName: string,
+      visRules: Record<string, unknown>[]
+    ): { visible: boolean; dx: number; dy: number; sc: number } => {
+      let cur: string | null = boneName;
+      let dx = 0;
+      let dy = 0;
+      let sc = 1;
+      const visited = new Set<string>();
+      while (cur && !visited.has(cur)) {
+        visited.add(cur);
+        if (!evalPartVisibility(cur, visRules, vars)) {
+          return { visible: false, dx: 0, dy: 0, sc: 0 };
+        }
+        const anim = bundle.bone_animations[cur];
+        if (anim) {
+          if (anim.scale !== undefined) {
+            const sVal = Array.isArray(anim.scale)
+              ? evalMolang(anim.scale[0], vars)
+              : evalMolang(anim.scale, vars);
+            if (sVal <= 0.001) return { visible: false, dx: 0, dy: 0, sc: 0 };
+            sc *= sVal;
+          }
+          if (Array.isArray(anim.position)) {
+            dx += evalMolang(anim.position[0], vars);
+            dy += evalMolang(anim.position[1], vars);
+          }
+        }
+        cur = geoBones[cur]?.parent || null;
+      }
+      return { visible: true, dx, dy, sc };
+    };
+
+    type QuadDraw = {
+      img: HTMLImageElement;
+      u: number;
+      v: number;
+      uw: number;
+      vh: number;
+      ox: number;
+      oy: number;
+      oz: number;
+      sx: number;
+      sy: number;
+      px: number;
+      py: number;
+      rz: number;
+      fx: boolean;
+      fy: boolean;
+      layer: number;
+    };
+
+    const quads: QuadDraw[] = [];
+
+    bundle.render_controllers.forEach((rc, rcIdx) => {
+      if (!evalMolang(rc.condition, vars)) return;
+
+      const geoId = resolveArrayExpr(rc.geometry, rc.geo_arrays, 'geometry.');
+      const geo = bundle.geometries[geoId];
+      if (!geo) return;
+
+      const texExpr = rc.textures[0] || '';
+      const texKey = resolveArrayExpr(texExpr, rc.tex_arrays, 'texture.');
+      const { img, meta } = loadTextureImage(texKey);
+      if (meta) usedTexMap.set(meta.id, meta);
+      if (!img) return;
+
+      const uvScaleX = img.naturalWidth / geo.tw;
+      const uvScaleY = img.naturalHeight / geo.th;
+
+      for (const [bname, bone] of Object.entries(geo.bones)) {
+        if (bname === 'background_far' || bname === 'single_page') continue;
+        if (!bone.cubes || bone.cubes.length === 0) continue;
+
+        const tr = evalBoneTransform(geo.bones, bname, rc.part_visibility);
+        if (!tr.visible) continue;
+
+        for (const c of bone.cubes) {
+          quads.push({
+            img,
+            u: c.u * uvScaleX,
+            v: c.v * uvScaleY,
+            uw: c.uw * uvScaleX,
+            vh: c.vh * uvScaleY,
+            ox: c.ox + tr.dx,
+            oy: c.oy + tr.dy,
+            oz: c.oz,
+            sx: c.sx * tr.sc,
+            sy: c.sy * tr.sc,
+            px: c.px + tr.dx,
+            py: c.py + tr.dy,
+            rz: c.rz + bone.rz,
+            fx: c.fx,
+            fy: c.fy,
+            layer: rcIdx,
+          });
+        }
+      }
+    });
+
+    // Draw back-to-front by render controller order & Z depth
+    quads.sort((a, b) => a.layer - b.layer || b.oz - a.oz);
+    for (const q of quads) {
+      const x = cx + q.ox * scale;
+      const y = cy - (q.oy + q.sy) * scale;
+      const w = q.sx * scale;
+      const h = q.sy * scale;
+
+      ctx.save();
+      if (Math.abs(q.rz) > 0.01) {
+        const pivotX = cx + q.px * scale;
+        const pivotY = cy - q.py * scale;
+        ctx.translate(pivotX, pivotY);
+        ctx.rotate((-q.rz * Math.PI) / 180);
+        ctx.translate(-pivotX, -pivotY);
+      }
+      if (q.fx || q.fy) {
+        ctx.translate(q.fx ? x + w : x, q.fy ? y + h : y);
+        ctx.scale(q.fx ? -1 : 1, q.fy ? -1 : 1);
+        ctx.drawImage(q.img, q.u, q.v, q.uw, q.vh, 0, 0, w, h);
+      } else {
+        ctx.drawImage(q.img, q.u, q.v, q.uw, q.vh, x, y, w, h);
+      }
+      ctx.restore();
+    }
+
+    setActiveTexIds(Array.from(usedTexMap.values()));
+  }, [bundle, vars, imgTick, loadTextureImage]);
+
+  if (!open) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs">
+      <div className="flex max-h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-purple-500/40 bg-[#12141e] shadow-2xl">
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3">
+          <div className="flex items-center gap-2.5">
+            <Gamepad2 className="h-5 w-5 text-purple-400" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">
+                游戏内真实交互模拟器 {bundle ? `— ${bundle.identifier}` : ''}
+              </h2>
+              <p className="text-[11px] text-slate-400">
+                支持键盘方向键 / WASD 导航、Enter 进入、空格返回，实时执行 render_controllers 与 Molang 显隐动画
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1 rounded-md bg-[#0b0d14] p-0.5 text-xs">
+              <button
+                onClick={() => setUseLocalized(true)}
+                className={`rounded px-2.5 py-1 ${
+                  useLocalized ? 'bg-emerald-500 font-semibold text-slate-950' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                汉化实时效果
+              </button>
+              <button
+                onClick={() => setUseLocalized(false)}
+                className={`rounded px-2.5 py-1 ${
+                  !useLocalized ? 'bg-slate-700 font-medium text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                英文原版
+              </button>
+            </div>
+            <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-4 lg:flex-row">
+          {loading ? (
+            <div className="flex flex-1 items-center justify-center py-24 text-sm text-slate-400">
+              <Loader2 className="mr-2 h-5 w-5 animate-spin text-purple-400" />
+              正在解析图鉴渲染控制器、骨骼动画与几何体...
+            </div>
+          ) : error ? (
+            <div className="flex flex-1 items-center justify-center py-24 text-sm text-rose-400">{error}</div>
+          ) : (
+            <>
+              {/* 16:9 Live Game Screen */}
+              <div className="flex flex-1 flex-col items-center">
+                <canvas
+                  ref={canvasRef}
+                  className="pixelated w-full max-w-[820px] rounded-xl border border-purple-500/40 shadow-2xl"
+                  style={{ aspectRatio: '16 / 9' }}
+                />
+
+                {/* Active textures strip — click to jump straight to editor */}
+                <div className="mt-3 w-full max-w-[820px] rounded-lg border border-slate-800 bg-[#161926] p-2.5">
+                  <div className="mb-1.5 text-[11px] font-medium text-slate-400">
+                    当前画面正在显示的贴图（点击可直接跳转汉化/微调）：
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {activeTexIds.map((t) => (
+                      <button
+                        key={t.id}
+                        onClick={() => {
+                          onJumpToTexture(t.id);
+                          onClose();
+                        }}
+                        className={`flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[11px] transition hover:border-amber-400 ${
+                          t.localized
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                            : 'border-slate-700 bg-[#0e1018] text-slate-300'
+                        }`}
+                      >
+                        <span>{t.path.split('/').pop()}</span>
+                        <ExternalLink className="h-3 w-3 opacity-60" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Touch / Gamepad & State Inspector */}
+              <div className="flex w-full shrink-0 flex-col gap-3 lg:w-64">
+                {/* Virtual Touch D-Pad */}
+                <div className="rounded-xl border border-slate-800 bg-[#161926] p-3">
+                  <div className="mb-2 text-center text-xs font-medium text-slate-300">触屏 / 方向键模拟</div>
+                  <div className="mx-auto grid w-36 grid-cols-3 gap-1.5">
+                    <div />
+                    <button
+                      onClick={moveUp}
+                      className="flex h-10 items-center justify-center rounded-lg bg-slate-800 text-slate-100 active:scale-95 hover:bg-purple-600"
+                      title="上 (W / ↑)"
+                    >
+                      <ArrowUp className="h-4 w-4" />
+                    </button>
+                    <div />
+                    <button
+                      onClick={moveLeft}
+                      className="flex h-10 items-center justify-center rounded-lg bg-slate-800 text-slate-100 active:scale-95 hover:bg-purple-600"
+                      title="左 (A / ←)"
+                    >
+                      <ArrowLeft className="h-4 w-4" />
+                    </button>
+                    <button
+                      onClick={actionEnter}
+                      className="flex h-10 items-center justify-center rounded-lg bg-amber-500 text-slate-950 active:scale-95 hover:bg-amber-400"
+                      title="进入/确认 (Enter)"
+                    >
+                      <CornerDownLeft className="h-4 w-4" />
+                    </button>
+                    <button
+                      onClick={moveRight}
+                      className="flex h-10 items-center justify-center rounded-lg bg-slate-800 text-slate-100 active:scale-95 hover:bg-purple-600"
+                      title="右 (D / →)"
+                    >
+                      <ArrowRight className="h-4 w-4" />
+                    </button>
+                    <div />
+                    <button
+                      onClick={moveDown}
+                      className="flex h-10 items-center justify-center rounded-lg bg-slate-800 text-slate-100 active:scale-95 hover:bg-purple-600"
+                      title="下 (S / ↓)"
+                    >
+                      <ArrowDown className="h-4 w-4" />
+                    </button>
+                    <button
+                      onClick={actionBack}
+                      className="flex h-10 items-center justify-center rounded-lg bg-slate-700 text-slate-200 active:scale-95 hover:bg-slate-600"
+                      title="返回上级 (Space)"
+                    >
+                      <Undo2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live Molang State Controls */}
+                <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#161926] p-3 text-xs">
+                  <div className="font-medium text-amber-300">实时 Molang 状态</div>
+
+                  <div>
+                    <div className="mb-1 flex justify-between text-[11px] text-slate-400">
+                      <span>焦点层级 (v.focus_state)</span>
+                      <span className="font-mono text-purple-300">{focusState}</span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 text-[10px]">
+                      {[
+                        [0, '顶部标签'],
+                        [1, '左侧分类'],
+                        [2, '条目列表'],
+                      ].map(([val, label]) => (
+                        <button
+                          key={val as number}
+                          onClick={() => setFocusState(val as number)}
+                          className={`rounded py-1 ${
+                            focusState === val ? 'bg-purple-500 font-semibold text-white' : 'bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1 flex justify-between text-[11px] text-slate-400">
+                      <span>标签页 (v.page_idx)</span>
+                      <span className="font-mono text-amber-300">
+                        {pageIdx} / {pageCount - 1}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(0, pageCount - 1)}
+                      value={pageIdx}
+                      onChange={(e) => {
+                        setPageIdx(parseInt(e.target.value, 10));
+                        setCategoryIdx(0);
+                        setEntryIdx(0);
+                      }}
+                      className="w-full accent-amber-500"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="mb-1 flex justify-between text-[11px] text-slate-400">
+                      <span>分类 (v.category_idx)</span>
+                      <span className="font-mono text-amber-300">
+                        {categoryIdx} / {catCount - 1}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(0, catCount - 1)}
+                      value={categoryIdx}
+                      onChange={(e) => {
+                        setCategoryIdx(parseInt(e.target.value, 10));
+                        setEntryIdx(0);
+                      }}
+                      className="w-full accent-amber-500"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="mb-1 flex justify-between text-[11px] text-slate-400">
+                      <span>条目 (v.entry_idx)</span>
+                      <span className="font-mono text-amber-300">
+                        {entryIdx} / {entryCount - 1}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(0, entryCount - 1)}
+                      value={entryIdx}
+                      onChange={(e) => setEntryIdx(parseInt(e.target.value, 10))}
+                      className="w-full accent-amber-500"
+                    />
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
