@@ -27,7 +27,8 @@ def _norm_tex(s: str) -> str:
 
 
 def _is_3d_geo(g: dict[str, Any]) -> bool:
-    """Return True if the geometry contains real 3D volume cubes (size_z > 0.05)."""
+    """Return True if the geometry is a real 3D model (not a flat 0..0.25 thick UI/image plane)."""
+    thick_cubes = 0
     for bone in g.get("bones") or []:
         if not isinstance(bone, dict):
             continue
@@ -37,8 +38,10 @@ def _is_3d_geo(g: dict[str, Any]) -> bool:
             size = cube.get("size")
             if isinstance(size, list) and len(size) == 3:
                 try:
-                    if abs(float(size[2])) > 0.05:
-                        return True
+                    if abs(float(size[2])) >= 0.5:
+                        thick_cubes += 1
+                        if thick_cubes >= 2:
+                            return True
                 except (TypeError, ValueError):
                     pass
     return False

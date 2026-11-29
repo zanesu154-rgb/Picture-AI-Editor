@@ -155,7 +155,7 @@ function InGameGeoStage({
         const pivotX = cx + px * scale;
         const pivotY = cy - py * scale;
         ctx.translate(pivotX, pivotY);
-        ctx.rotate((-rz * Math.PI) / 180);
+        ctx.rotate((rz * Math.PI) / 180);
         ctx.translate(-pivotX, -pivotY);
       }
 

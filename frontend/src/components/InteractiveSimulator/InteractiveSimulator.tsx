@@ -423,7 +423,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
         const pivotX = cx + q.px * scale;
         const pivotY = cy - q.py * scale;
         ctx.translate(pivotX, pivotY);
-        ctx.rotate((-q.rz * Math.PI) / 180);
+        ctx.rotate((q.rz * Math.PI) / 180);
         ctx.translate(-pivotX, -pivotY);
       }
       if (q.fx || q.fy) {
