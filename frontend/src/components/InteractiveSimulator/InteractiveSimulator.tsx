@@ -238,12 +238,17 @@ export function InteractiveSimulator({ open, projectId, onClose, onJumpToTexture
       return expr;
     };
 
-    // Helper: compute accumulated bone transform (offsetX, offsetY, visible, scale) via parent chain
+    // Helper: compute accumulated bone transform (offsetX, offsetY, visible, scale) via parent chain.
+    // Note: in Bedrock render_controllers, `part_visibility` applies to the bone's own geometry only
+    // (it does NOT hide child bones that match e.g. `*_idx*`), whereas animation `scale: 0` propagates to children.
     const evalBoneTransform = (
       geoBones: Record<string, { parent: string | null; px: number; py: number; rz: number }>,
       boneName: string,
       visRules: Record<string, unknown>[]
     ): { visible: boolean; dx: number; dy: number; sc: number } => {
+      if (!evalPartVisibility(boneName, visRules, vars)) {
+        return { visible: false, dx: 0, dy: 0, sc: 0 };
+      }
       let cur: string | null = boneName;
       let dx = 0;
       let dy = 0;
@@ -251,9 +256,6 @@ export function InteractiveSimulator({ open, projectId, onClose, onJumpToTexture
       const visited = new Set<string>();
       while (cur && !visited.has(cur)) {
         visited.add(cur);
-        if (!evalPartVisibility(cur, visRules, vars)) {
-          return { visible: false, dx: 0, dy: 0, sc: 0 };
-        }
         const anim = bundle.bone_animations[cur];
         if (anim) {
           if (anim.scale !== undefined) {

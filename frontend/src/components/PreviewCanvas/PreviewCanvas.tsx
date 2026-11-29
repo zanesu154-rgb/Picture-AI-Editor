@@ -71,12 +71,14 @@ function rgbaToHex(r: number, g: number, b: number): string {
  * layering `background.geo.json` frames underneath the current texture's quads.
  */
 function InGameGeoStage({
+  texturePath,
   origImg,
   locImg,
   backdropImg,
   backdropSlices,
   slices,
 }: {
+  texturePath: string;
   origImg: HTMLImageElement | null;
   locImg: HTMLImageElement | null;
   backdropImg: HTMLImageElement | null;
@@ -86,6 +88,8 @@ function InGameGeoStage({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [showLocalized, setShowLocalized] = useState(true);
   const [showBackdropFrames, setShowBackdropFrames] = useState(true);
+
+  const isContentSheet = /_contents_/i.test(texturePath) && !/common/i.test(texturePath);
 
   // Group slices by ui_file (geometry identifier) so user can switch layouts if shared
   const geoGroups = useMemo(() => {
@@ -130,8 +134,14 @@ function InGameGeoStage({
     const drawQuad = (img: HTMLImageElement, s: UvSlice) => {
       if (!s.scene) return;
       const { ox, oy, sx, sy, px, py, rz, flip_x, flip_y } = s.scene;
-      // Skip fullscreen far-plane tiny 1x1 markers that would clutter the center
-      if (s.control_name === 'background_far' || s.control_name === 'single_page') return;
+      // Skip fullscreen far-plane & alignment corner markers
+      if (
+        s.control_name === 'background_far' ||
+        s.control_name === 'single_page' ||
+        s.control_name === 'menu_centering'
+      ) {
+        return;
+      }
 
       const x = cx + ox * scale;
       const y = cy - (oy + sy) * scale;
@@ -173,9 +183,10 @@ function InGameGeoStage({
     const activeGroup = geoGroups[selectedGeoIdx]?.[1] || [];
     if (activeImg) {
       for (const s of activeGroup) {
-        if (s.scene) {
-          items.push({ img: activeImg, slice: s, z: s.scene.oz, layer: 1 });
-        }
+        if (!s.scene) continue;
+        // For content sheets, Bedrock's part_visibility only draws *_idx* bones (non-idx bones use *_common.png)
+        if (isContentSheet && !(s.control_name || '').includes('_idx')) continue;
+        items.push({ img: activeImg, slice: s, z: s.scene.oz, layer: 1 });
       }
     }
 
@@ -183,7 +194,7 @@ function InGameGeoStage({
     for (const item of items) {
       drawQuad(item.img, item.slice);
     }
-  }, [origImg, locImg, backdropImg, backdropSlices, geoGroups, selectedGeoIdx, showLocalized, showBackdropFrames]);
+  }, [origImg, locImg, backdropImg, backdropSlices, geoGroups, selectedGeoIdx, showLocalized, showBackdropFrames, isContentSheet]);
 
   return (
     <div className="space-y-3">
@@ -1281,6 +1292,7 @@ export function PreviewCanvas({
 
               {hasGeoScene && uvSubMode === 'ingame' ? (
                 <InGameGeoStage
+                  texturePath={texture.pack_rel_path}
                   origImg={origImgEl}
                   locImg={locImgEl}
                   backdropImg={backdropImgEl}
