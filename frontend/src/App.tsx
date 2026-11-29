@@ -305,6 +305,19 @@ export default function App() {
 
         {/* Right actions */}
         <div className="flex items-center gap-2 text-xs">
+          {project && interactiveItems.length === 0 && (
+            <button
+              onClick={() => {
+                setActiveSimItem(null);
+                setShowSimulator(true);
+              }}
+              className="flex items-center gap-1.5 rounded-md border border-purple-500/40 bg-purple-500/10 px-2.5 py-1 font-medium text-purple-300 hover:bg-purple-500/25"
+              title="打开游戏内交互模拟器"
+            >
+              <Gamepad2 className="h-3.5 w-3.5 text-purple-300" />
+              游戏内交互模拟
+            </button>
+          )}
           {project && interactiveItems.length === 1 && (
             <button
               onClick={() => {
