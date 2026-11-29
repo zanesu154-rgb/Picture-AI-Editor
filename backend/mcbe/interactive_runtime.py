@@ -174,7 +174,8 @@ def list_interactive_guidebook_items(
             or lang_by_key.get(f"item.{ident}".lower())
             or short
         )
-        # Strip MCBE § formatting codes
+        # Strip MCBE § formatting codes and ~LINEBREAK~ / newline lore suffixes
+        display_name = re.split(r"~LINEBREAK~|\\n|\n", display_name, maxsplit=1)[0]
         display_name = re.sub(r"§[0-9a-zA-Z]", "", display_name).strip() or short
 
         # Try to find item icon texture
@@ -343,11 +344,11 @@ def extract_interactive_guidebook(
             }
         )
 
-    # 3. Extract UI selection animations (tabs, categories, entries)
+    # 3. Extract UI selection animations (tabs, categories, entries) + background_scrolling
     ui_bone_anims: dict[str, dict[str, Any]] = {}
     wanted_anim_ids = {
         v for k, v in att_animations.items()
-        if isinstance(v, str) and ("selection." in k or "guidebook_ui.selection" in v)
+        if isinstance(v, str) and ("selection." in k or "guidebook_ui.selection" in v or k == "scale" or v.endswith(".scale"))
     }
     if wanted_anim_ids:
         for p in root_dir.rglob("*.animation.json"):
@@ -362,8 +363,12 @@ def extract_interactive_guidebook(
                 anim_obj = anims.get(aid)
                 if not isinstance(anim_obj, dict):
                     continue
+                is_scale_anim = aid.endswith(".scale")
                 for bname, bprops in (anim_obj.get("bones") or {}).items():
                     if not isinstance(bprops, dict):
+                        continue
+                    # From global scale anim, only take background_scrolling (skip 200x background_far & 0.7 global scale)
+                    if is_scale_anim and bname != "background_scrolling":
                         continue
                     entry = ui_bone_anims.setdefault(bname, {})
                     if "scale" in bprops:

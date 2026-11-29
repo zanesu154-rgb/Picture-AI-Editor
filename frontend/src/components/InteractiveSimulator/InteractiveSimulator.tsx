@@ -152,6 +152,25 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     return () => window.removeEventListener('keydown', onKey);
   }, [open, moveLeft, moveRight, moveUp, moveDown, actionEnter, actionBack, onClose]);
 
+  const [lifeTime, setLifeTime] = useState(0);
+
+  // Animate q.life_time (~20fps) for scrolling background pattern
+  useEffect(() => {
+    if (!open || !bundle) return;
+    let raf = 0;
+    let last = 0;
+    const start = performance.now();
+    const tick = (now: number) => {
+      if (now - last >= 50) {
+        last = now;
+        setLifeTime((now - start) / 1000);
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [open, bundle]);
+
   const vars: MolangVars = useMemo(
     () => ({
       'v.show_guidebook': 1,
@@ -168,8 +187,9 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
       'v.offset_x': 0,
       'v.offset_y': 0,
       'v.scale': 100,
+      'q.life_time': lifeTime,
     }),
-    [pageIdx, categoryIdx, entryIdx, focusState, catCount, entryCount]
+    [pageIdx, categoryIdx, entryIdx, focusState, catCount, entryCount, lifeTime]
   );
 
   const loadTextureImage = useCallback(
@@ -226,7 +246,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
 
     const usedTexMap = new Map<string, { id: string; path: string; localized: boolean }>();
 
-    const resolveArrayExpr = (expr: string, arrays: Record<string, string[]>, prefix: string): string => {
+    const resolveGeoExpr = (expr: string, arrays: Record<string, string[]>): string => {
       const m = ARRAY_ACCESS_RE.exec(expr.trim());
       if (m) {
         const arr = arrays[m[1]];
@@ -234,10 +254,22 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
         const idx = Math.max(0, Math.min(arr.length - 1, Math.floor(evalMolang(m[2], vars))));
         return arr[idx] || '';
       }
-      if (expr.toLowerCase().startsWith(prefix)) {
-        return expr.slice(prefix.length);
+      // Single geometry expressions are already resolved full `geometry.*` identifiers from backend
+      return expr.trim();
+    };
+
+    const resolveTexExpr = (expr: string, arrays: Record<string, string[]>): string => {
+      const m = ARRAY_ACCESS_RE.exec(expr.trim());
+      if (m) {
+        const arr = arrays[m[1]];
+        if (!arr || arr.length === 0) return '';
+        const idx = Math.max(0, Math.min(arr.length - 1, Math.floor(evalMolang(m[2], vars))));
+        return arr[idx] || '';
       }
-      return expr;
+      if (expr.toLowerCase().startsWith('texture.')) {
+        return expr.slice('texture.'.length);
+      }
+      return expr.trim();
     };
 
     // Helper: compute accumulated bone transform (offsetX, offsetY, visible, scale) via parent chain.
@@ -247,14 +279,16 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
       geoBones: Record<string, { parent: string | null; px: number; py: number; rz: number }>,
       boneName: string,
       visRules: Record<string, unknown>[]
-    ): { visible: boolean; dx: number; dy: number; sc: number } => {
+    ): { visible: boolean; dx: number; dy: number; sc: number; spx: number; spy: number } => {
       if (!evalPartVisibility(boneName, visRules, vars)) {
-        return { visible: false, dx: 0, dy: 0, sc: 0 };
+        return { visible: false, dx: 0, dy: 0, sc: 0, spx: 0, spy: 0 };
       }
       let cur: string | null = boneName;
       let dx = 0;
       let dy = 0;
       let sc = 1;
+      let spx = geoBones[boneName]?.px ?? 0;
+      let spy = geoBones[boneName]?.py ?? 0;
       const visited = new Set<string>();
       while (cur && !visited.has(cur)) {
         visited.add(cur);
@@ -264,8 +298,12 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
             const sVal = Array.isArray(anim.scale)
               ? evalMolang(anim.scale[0], vars)
               : evalMolang(anim.scale, vars);
-            if (sVal <= 0.001) return { visible: false, dx: 0, dy: 0, sc: 0 };
-            sc *= sVal;
+            if (sVal <= 0.001) return { visible: false, dx: 0, dy: 0, sc: 0, spx: 0, spy: 0 };
+            if (Math.abs(sVal - 1) > 0.001) {
+              sc *= sVal;
+              spx = geoBones[cur]?.px ?? spx;
+              spy = geoBones[cur]?.py ?? spy;
+            }
           }
           if (Array.isArray(anim.position)) {
             dx += evalMolang(anim.position[0], vars);
@@ -274,7 +312,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
         }
         cur = geoBones[cur]?.parent || null;
       }
-      return { visible: true, dx, dy, sc };
+      return { visible: true, dx, dy, sc, spx, spy };
     };
 
     type QuadDraw = {
@@ -291,6 +329,9 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
       px: number;
       py: number;
       rz: number;
+      sc: number;
+      spx: number;
+      spy: number;
       fx: boolean;
       fy: boolean;
       layer: number;
@@ -301,12 +342,12 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     bundle.render_controllers.forEach((rc, rcIdx) => {
       if (!evalMolang(rc.condition, vars)) return;
 
-      const geoId = resolveArrayExpr(rc.geometry, rc.geo_arrays, 'geometry.');
+      const geoId = resolveGeoExpr(rc.geometry, rc.geo_arrays);
       const geo = bundle.geometries[geoId];
       if (!geo) return;
 
       const texExpr = rc.textures[0] || '';
-      const texKey = resolveArrayExpr(texExpr, rc.tex_arrays, 'texture.');
+      const texKey = resolveTexExpr(texExpr, rc.tex_arrays);
       const { img, meta } = loadTextureImage(texKey);
       if (meta) usedTexMap.set(meta.id, meta);
       if (!img) return;
@@ -331,11 +372,14 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
             ox: c.ox + tr.dx,
             oy: c.oy + tr.dy,
             oz: c.oz,
-            sx: c.sx * tr.sc,
-            sy: c.sy * tr.sc,
+            sx: c.sx,
+            sy: c.sy,
             px: c.px + tr.dx,
             py: c.py + tr.dy,
             rz: c.rz + bone.rz,
+            sc: tr.sc,
+            spx: tr.spx + tr.dx,
+            spy: tr.spy + tr.dy,
             fx: c.fx,
             fy: c.fy,
             layer: rcIdx,
@@ -344,8 +388,8 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
       }
     });
 
-    // Draw back-to-front by render controller order & Z depth
-    quads.sort((a, b) => a.layer - b.layer || b.oz - a.oz);
+    // Painter's algorithm: pure Z-depth back-to-front (background_scrolling +0.575 -> walls +0.075 -> entries 0 -> list_fade -0.3 -> contents -0.5..-1.075)
+    quads.sort((a, b) => b.oz - a.oz || a.layer - b.layer);
     for (const q of quads) {
       const x = cx + q.ox * scale;
       const y = cy - (q.oy + q.sy) * scale;
@@ -353,6 +397,13 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
       const h = q.sy * scale;
 
       ctx.save();
+      if (Math.abs(q.sc - 1) > 0.001) {
+        const spxScreen = cx + q.spx * scale;
+        const spyScreen = cy - q.spy * scale;
+        ctx.translate(spxScreen, spyScreen);
+        ctx.scale(q.sc, q.sc);
+        ctx.translate(-spxScreen, -spyScreen);
+      }
       if (Math.abs(q.rz) > 0.01) {
         const pivotX = cx + q.px * scale;
         const pivotY = cy - q.py * scale;
