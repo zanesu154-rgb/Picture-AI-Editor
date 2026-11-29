@@ -1,0 +1,116 @@
+"""Isolated subprocess runner for AI-generated Python localization scripts."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from backend.config import FONTS_DIR, ROOT_DIR
+from backend.pixel_toolkit.auditor import audit_custom_uv_slices, make_diff_image
+
+_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n([\s\S]*?)```", re.IGNORECASE)
+
+
+@dataclass
+class ScriptRunResult:
+    ok: bool
+    stdout: str
+    stderr: str
+    output_png_path: Path | None
+    diff_png_path: Path | None
+    diff_stats: dict[str, Any]
+    audit_issues: list[str]
+
+
+def extract_python_code(llm_response: str) -> str:
+    """Extract the largest python fenced code block from an LLM response."""
+    matches = _CODE_BLOCK_RE.findall(llm_response or "")
+    if matches:
+        # Pick the longest block in case there are small snippet examples
+        return max(matches, key=len).strip() + "\n"
+    return (llm_response or "").strip() + "\n"
+
+
+def execute_localization_script(
+    script_code: str,
+    script_path: Path,
+    orig_png_path: Path,
+    output_png_path: Path,
+    diff_png_path: Path,
+    uv_slices: list[dict[str, Any]] | None = None,
+    timeout: int = 35,
+) -> ScriptRunResult:
+    """Write and execute a localization Python script in an isolated subprocess."""
+    script_path.parent.mkdir(parents=True, exist_ok=True)
+    output_png_path.parent.mkdir(parents=True, exist_ok=True)
+    script_path.write_text(script_code, encoding="utf-8")
+
+    env = os.environ.copy()
+    env["INPUT_PNG"] = str(orig_png_path.resolve())
+    env["OUTPUT_PNG"] = str(output_png_path.resolve())
+    env["PAE_FONTS_DIR"] = str(FONTS_DIR.resolve())
+    # Allow both `from pixel_toolkit import ...` and `from backend.pixel_toolkit import ...`
+    py_paths = [str((ROOT_DIR / "backend").resolve()), str(ROOT_DIR.resolve())]
+    if env.get("PYTHONPATH"):
+        py_paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script_path.resolve())],
+            cwd=str(script_path.parent.resolve()),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return ScriptRunResult(
+            ok=False,
+            stdout=(exc.stdout or "") if isinstance(exc.stdout, str) else "",
+            stderr=f"脚本执行超时（>{timeout}s）",
+            output_png_path=None,
+            diff_png_path=None,
+            diff_stats={},
+            audit_issues=[],
+        )
+
+    if proc.returncode != 0:
+        return ScriptRunResult(
+            ok=False,
+            stdout=proc.stdout,
+            stderr=proc.stderr or f"进程退出码 {proc.returncode}",
+            output_png_path=None,
+            diff_png_path=None,
+            diff_stats={},
+            audit_issues=[],
+        )
+
+    if not output_png_path.exists():
+        return ScriptRunResult(
+            ok=False,
+            stdout=proc.stdout,
+            stderr="脚本正常退出，但未生成 OUTPUT_PNG 文件。请确保脚本保存结果到 os.environ['OUTPUT_PNG']。",
+            output_png_path=None,
+            diff_png_path=None,
+            diff_stats={},
+            audit_issues=[],
+        )
+
+    diff_stats = make_diff_image(orig_png_path, output_png_path, diff_png_path)
+    audit_issues = audit_custom_uv_slices(orig_png_path, output_png_path, uv_slices or [])
+
+    return ScriptRunResult(
+        ok=True,
+        stdout=proc.stdout,
+        stderr=proc.stderr,
+        output_png_path=output_png_path,
+        diff_png_path=diff_png_path,
+        diff_stats=diff_stats,
+        audit_issues=audit_issues,
+    )

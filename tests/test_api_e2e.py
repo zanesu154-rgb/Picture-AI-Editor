@@ -1,0 +1,89 @@
+"""End-to-end FastAPI API integration tests."""
+from __future__ import annotations
+
+import io
+import json
+import zipfile
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+from backend.main import app
+
+
+def test_health_skills_fonts_and_project_workflow(tmp_path: Path):
+    with TestClient(app) as client:
+        # 1. Health
+        r = client.get("/api/health")
+        assert r.status_code == 200
+        assert r.json()["status"] == "ok"
+
+        # 2. Builtin SKILL.md seeded automatically
+        r = client.get("/api/skills")
+        assert r.status_code == 200
+        skills = r.json()
+        assert any("mcbe-guidebook-localization" in s["filename"] for s in skills)
+
+        # 3. Fonts presets endpoint (Unifont, 8px, 10px, 12px)
+        r = client.get("/api/fonts")
+        assert r.status_code == 200
+        fonts_data = r.json()
+        preset_ids = {p["id"] for p in fonts_data["presets"]}
+        assert {"fusion-pixel-8px", "fusion-pixel-10px", "fusion-pixel-12px", "unifont"}.issubset(preset_ids)
+
+        # 4. Import a .zip resource pack via multipart upload
+        buf = io.BytesIO()
+        img = Image.new("RGBA", (256, 128), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        for row in range(4):
+            for x in range(10, 180, 6):
+                d.rectangle([x, 12 + row * 22, x + 3, 19 + row * 22], fill=(227, 120, 64, 255))
+        img_bytes = io.BytesIO()
+        img.save(img_bytes, format="PNG")
+
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("manifest.json", json.dumps({"format_version": 2, "header": {"name": "E2E Pack"}}))
+            zf.writestr("texts/zh_CN.lang", "item.e2e:book.name=秘境指南\n")
+            zf.writestr("textures/ui/guidebook_page.png", img_bytes.getvalue())
+
+        r = client.post(
+            "/api/projects/import-archive",
+            files={"file": ("e2e_sample.zip", buf.getvalue(), "application/zip")},
+        )
+        assert r.status_code == 200, r.text
+        proj = r.json()
+        pid = proj["id"]
+        assert len(proj["textures"]) == 1
+        tid = proj["textures"][0]["id"]
+
+        try:
+            # 5. Run a manual 1-bit pixel localization script through workbench endpoint
+            script = """import os
+from PIL import Image
+from pixel_toolkit import load_image, save_image, get_font, draw_bl, C_BRIGHT, C_SHADOW
+orig_img, orig_arr = load_image(os.environ["INPUT_PNG"])
+out_img = Image.fromarray(orig_arr.copy(), "RGBA")
+draw_bl(out_img, (10, 10), "秘境指南", get_font("10px"), C_BRIGHT, C_SHADOW)
+save_image(out_img, os.environ["OUTPUT_PNG"])
+"""
+            r = client.post(
+                f"/api/projects/{pid}/textures/{tid}/run-script",
+                json={"script_code": script, "summary": "E2E 脚本测试"},
+            )
+            assert r.status_code == 200, r.text
+            res = r.json()
+            assert res["ok"] is True, res
+            vid = res["version"]["id"]
+
+            # 6. Verify version image & diff image endpoints
+            assert client.get(f"/api/projects/{pid}/textures/{tid}/versions/{vid}/image.png").status_code == 200
+            assert client.get(f"/api/projects/{pid}/textures/{tid}/versions/{vid}/diff.png").status_code == 200
+
+            # 7. Verify export endpoint (.mcaddon & override .mcpack)
+            exp = client.get(f"/api/projects/{pid}/export?mode=override_mcpack")
+            assert exp.status_code == 200
+            assert exp.content[:2] == b"PK"
+        finally:
+            # Clean up test project
+            client.delete(f"/api/projects/{pid}")

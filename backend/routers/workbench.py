@@ -1,0 +1,414 @@
+"""Workbench router: AI code-driven localization, visual annotation refinement, manual script run, and version snapshots."""
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from backend.ai.llm_client import call_vision_llm
+from backend.ai.prompt_builder import (
+    build_error_fix_request,
+    build_initial_localization_request,
+    build_refinement_request,
+    build_system_prompt,
+)
+from backend.ai.script_runner import execute_localization_script, extract_python_code
+from backend.config import FONTS_DIR, PROJECTS_DIR
+from backend.db import get_conn, now_ts, parse_json_col, row_to_dict
+from backend.routers.settings import get_active_llm_profile
+from backend.routers.skills import get_enabled_skills
+
+router = APIRouter(prefix="/api/projects/{project_id}/textures/{texture_id}", tags=["workbench"])
+
+
+class GenerateBody(BaseModel):
+    user_instruction: str = ""
+    lang_keys: list[str] | None = None
+    profile_id: str | None = None
+    auto_retry_on_error: bool = True
+
+
+class AnnotationItem(BaseModel):
+    x: int
+    y: int
+    w: int = 16
+    h: int = 16
+    comment: str = Field(..., min_length=1)
+
+
+class RefineBody(BaseModel):
+    annotations: list[AnnotationItem] = Field(default_factory=list)
+    extra_instruction: str = ""
+    current_script: str | None = None
+    profile_id: str | None = None
+    auto_retry_on_error: bool = True
+
+
+class RunScriptBody(BaseModel):
+    script_code: str = Field(..., min_length=1)
+    summary: str = "手动修改脚本执行"
+
+
+def _load_project_and_texture(project_id: str, texture_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    with get_conn() as conn:
+        proj = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        tex = row_to_dict(
+            conn.execute(
+                "SELECT * FROM texture_items WHERE id = ? AND project_id = ?",
+                (texture_id, project_id),
+            ).fetchone()
+        )
+    if not proj or not tex:
+        raise HTTPException(status_code=404, detail="项目或贴图不存在")
+    return proj, tex
+
+
+def _next_version_num(texture_id: str) -> int:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT MAX(version_num) FROM texture_versions WHERE texture_id = ?", (texture_id,)
+        ).fetchone()
+    return int(row[0] or 0) + 1
+
+
+def _serialize_version(row: dict[str, Any]) -> dict[str, Any]:
+    out = dict(row)
+    out["annotations"] = parse_json_col(out.pop("annotations_json", "[]"), [])
+    out["audit_issues"] = parse_json_col(out.pop("audit_issues_json", "[]"), [])
+    script_p = Path(out.get("script_path", ""))
+    out["script_code"] = script_p.read_text(encoding="utf-8", errors="replace") if script_p.exists() else ""
+    return out
+
+
+def _effective_uv_slices(tex: dict[str, Any]) -> list[dict[str, Any]]:
+    manual = parse_json_col(tex.get("manual_uv_json", "[]"), [])
+    parsed = parse_json_col(tex.get("uv_slices_json", "[]"), [])
+    return manual if manual else parsed
+
+
+def _save_version_snapshot(
+    project_id: str,
+    texture_id: str,
+    version_id: str,
+    version_num: int,
+    mode: str,
+    prompt_summary: str,
+    annotations: list[dict[str, Any]],
+    script_path: Path,
+    output_png_path: Path,
+    diff_png_path: Path,
+    stdout_log: str,
+    audit_issues: list[str],
+) -> dict[str, Any]:
+    ts = now_ts()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO texture_versions
+            (id, texture_id, project_id, version_num, mode, prompt_summary, annotations_json,
+             script_path, output_png_path, diff_png_path, stdout_log, audit_issues_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                version_id,
+                texture_id,
+                project_id,
+                version_num,
+                mode,
+                prompt_summary,
+                json.dumps(annotations, ensure_ascii=False),
+                str(script_path),
+                str(output_png_path),
+                str(diff_png_path),
+                stdout_log,
+                json.dumps(audit_issues, ensure_ascii=False),
+                ts,
+            ),
+        )
+        conn.execute(
+            "UPDATE texture_items SET active_version_id = ?, updated_at = ? WHERE id = ?",
+            (version_id, ts, texture_id),
+        )
+        conn.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (ts, project_id))
+        row = row_to_dict(conn.execute("SELECT * FROM texture_versions WHERE id = ?", (version_id,)).fetchone())
+    return _serialize_version(row)
+
+
+@router.get("/versions")
+def list_versions(project_id: str, texture_id: str):
+    _load_project_and_texture(project_id, texture_id)
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM texture_versions WHERE texture_id = ? AND project_id = ? ORDER BY version_num DESC",
+            (texture_id, project_id),
+        ).fetchall()
+    return [_serialize_version(dict(r)) for r in rows]
+
+
+@router.get("/versions/{version_id}/image.png")
+def get_version_image(project_id: str, texture_id: str, version_id: str):
+    with get_conn() as conn:
+        row = row_to_dict(
+            conn.execute(
+                "SELECT output_png_path FROM texture_versions WHERE id = ? AND texture_id = ? AND project_id = ?",
+                (version_id, texture_id, project_id),
+            ).fetchone()
+        )
+    if not row or not Path(row["output_png_path"]).exists():
+        raise HTTPException(status_code=404, detail="版本图片不存在")
+    return FileResponse(row["output_png_path"], media_type="image/png")
+
+
+@router.get("/versions/{version_id}/diff.png")
+def get_version_diff(project_id: str, texture_id: str, version_id: str):
+    with get_conn() as conn:
+        row = row_to_dict(
+            conn.execute(
+                "SELECT diff_png_path FROM texture_versions WHERE id = ? AND texture_id = ? AND project_id = ?",
+                (version_id, texture_id, project_id),
+            ).fetchone()
+        )
+    if not row or not row["diff_png_path"] or not Path(row["diff_png_path"]).exists():
+        raise HTTPException(status_code=404, detail="差异图不存在")
+    return FileResponse(row["diff_png_path"], media_type="image/png")
+
+
+@router.post("/generate")
+async def generate_localization(project_id: str, texture_id: str, body: GenerateBody):
+    proj, tex = _load_project_and_texture(project_id, texture_id)
+    profile = get_active_llm_profile(body.profile_id)
+    skills = get_enabled_skills()
+    system_prompt = build_system_prompt(skills)
+
+    orig_path = Path(proj["root_dir"]) / tex["rel_path"]
+    if not orig_path.exists():
+        raise HTTPException(status_code=404, detail="原始贴图不存在")
+
+    meta = parse_json_col(proj.get("meta_json", "{}"), {})
+    all_lang = meta.get("lang_entries", [])
+    if body.lang_keys:
+        key_set = set(body.lang_keys)
+        lang_glossary = [e for e in all_lang if e.get("key") in key_set]
+    else:
+        lang_glossary = all_lang[:100]
+
+    avail_fonts = sorted(
+        p.name for p in FONTS_DIR.iterdir()
+        if p.is_file() and p.suffix.lower() in (".ttf", ".otf", ".ttc")
+    ) if FONTS_DIR.exists() else []
+
+    uv_slices = _effective_uv_slices(tex)
+    user_text, images = build_initial_localization_request(
+        orig_png_path=orig_path,
+        pack_rel_path=tex["pack_rel_path"],
+        width=tex["width"],
+        height=tex["height"],
+        uv_slices=uv_slices,
+        lang_glossary=lang_glossary,
+        available_fonts=avail_fonts,
+        user_instruction=body.user_instruction,
+    )
+
+    try:
+        llm_reply = await call_vision_llm(profile, system_prompt, user_text, images)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"调用大模型失败: {exc}") from exc
+
+    script_code = extract_python_code(llm_reply)
+    v_num = _next_version_num(texture_id)
+    v_id = uuid.uuid4().hex[:10]
+    v_dir = PROJECTS_DIR / project_id / "versions" / texture_id / f"v{v_num}_{v_id}"
+    script_path = v_dir / "render.py"
+    out_png = v_dir / "output.png"
+    diff_png = v_dir / "diff.png"
+
+    run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
+
+    # Optional single automatic retry on Python runtime/syntax error
+    if not run_res.ok and body.auto_retry_on_error:
+        fix_prompt, _ = build_error_fix_request(script_code, run_res.stderr)
+        try:
+            fix_reply = await call_vision_llm(profile, system_prompt, fix_prompt, [])
+            script_code = extract_python_code(fix_reply)
+            run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
+        except Exception:
+            pass
+
+    if not run_res.ok:
+        return {
+            "ok": False,
+            "script_code": script_code,
+            "stdout": run_res.stdout,
+            "stderr": run_res.stderr,
+            "detail": "AI 生成的脚本执行失败，您可以在脚本编辑器中查看报错并手动修改运行。",
+        }
+
+    version = _save_version_snapshot(
+        project_id=project_id,
+        texture_id=texture_id,
+        version_id=v_id,
+        version_num=v_num,
+        mode="initial",
+        prompt_summary=body.user_instruction.strip() or "AI 初次像素汉化",
+        annotations=[],
+        script_path=script_path,
+        output_png_path=out_png,
+        diff_png_path=diff_png,
+        stdout_log=(run_res.stdout + "\n" + run_res.stderr).strip(),
+        audit_issues=run_res.audit_issues,
+    )
+    return {"ok": True, "version": version, "diff_stats": run_res.diff_stats}
+
+
+@router.post("/refine")
+async def refine_localization(project_id: str, texture_id: str, body: RefineBody):
+    proj, tex = _load_project_and_texture(project_id, texture_id)
+    profile = get_active_llm_profile(body.profile_id)
+    skills = get_enabled_skills()
+    system_prompt = build_system_prompt(skills)
+
+    orig_path = Path(proj["root_dir"]) / tex["rel_path"]
+    active_vid = tex.get("active_version_id")
+    if not active_vid:
+        raise HTTPException(status_code=400, detail="请先完成初次汉化后再提交批注返修")
+
+    with get_conn() as conn:
+        active_ver = row_to_dict(
+            conn.execute("SELECT * FROM texture_versions WHERE id = ?", (active_vid,)).fetchone()
+        )
+    if not active_ver:
+        raise HTTPException(status_code=404, detail="当前激活版本不存在")
+
+    curr_png = Path(active_ver["output_png_path"])
+    current_script = body.current_script
+    if not current_script:
+        sp = Path(active_ver["script_path"])
+        current_script = sp.read_text(encoding="utf-8", errors="replace") if sp.exists() else ""
+
+    ann_dicts = [a.model_dump() for a in body.annotations]
+    user_text, images = build_refinement_request(
+        orig_png_path=orig_path,
+        curr_png_path=curr_png,
+        current_script=current_script,
+        annotations=ann_dicts,
+        extra_instruction=body.extra_instruction,
+    )
+
+    try:
+        llm_reply = await call_vision_llm(profile, system_prompt, user_text, images)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"调用大模型失败: {exc}") from exc
+
+    script_code = extract_python_code(llm_reply)
+    uv_slices = _effective_uv_slices(tex)
+    v_num = _next_version_num(texture_id)
+    v_id = uuid.uuid4().hex[:10]
+    v_dir = PROJECTS_DIR / project_id / "versions" / texture_id / f"v{v_num}_{v_id}"
+    script_path = v_dir / "render.py"
+    out_png = v_dir / "output.png"
+    diff_png = v_dir / "diff.png"
+
+    run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
+    if not run_res.ok and body.auto_retry_on_error:
+        fix_prompt, _ = build_error_fix_request(script_code, run_res.stderr)
+        try:
+            fix_reply = await call_vision_llm(profile, system_prompt, fix_prompt, [])
+            script_code = extract_python_code(fix_reply)
+            run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
+        except Exception:
+            pass
+
+    if not run_res.ok:
+        return {
+            "ok": False,
+            "script_code": script_code,
+            "stdout": run_res.stdout,
+            "stderr": run_res.stderr,
+            "detail": "返修脚本执行失败，请在脚本编辑器中检查错误。",
+        }
+
+    summary = f"批注返修（{len(ann_dicts)} 处标注）"
+    if body.extra_instruction.strip():
+        summary += f"：{body.extra_instruction.strip()[:40]}"
+
+    version = _save_version_snapshot(
+        project_id=project_id,
+        texture_id=texture_id,
+        version_id=v_id,
+        version_num=v_num,
+        mode="refine",
+        prompt_summary=summary,
+        annotations=ann_dicts,
+        script_path=script_path,
+        output_png_path=out_png,
+        diff_png_path=diff_png,
+        stdout_log=(run_res.stdout + "\n" + run_res.stderr).strip(),
+        audit_issues=run_res.audit_issues,
+    )
+    return {"ok": True, "version": version, "diff_stats": run_res.diff_stats}
+
+
+@router.post("/run-script")
+def run_manual_script(project_id: str, texture_id: str, body: RunScriptBody):
+    proj, tex = _load_project_and_texture(project_id, texture_id)
+    orig_path = Path(proj["root_dir"]) / tex["rel_path"]
+    uv_slices = _effective_uv_slices(tex)
+
+    v_num = _next_version_num(texture_id)
+    v_id = uuid.uuid4().hex[:10]
+    v_dir = PROJECTS_DIR / project_id / "versions" / texture_id / f"v{v_num}_{v_id}"
+    script_path = v_dir / "render.py"
+    out_png = v_dir / "output.png"
+    diff_png = v_dir / "diff.png"
+
+    run_res = execute_localization_script(body.script_code, script_path, orig_path, out_png, diff_png, uv_slices)
+    if not run_res.ok:
+        return {
+            "ok": False,
+            "script_code": body.script_code,
+            "stdout": run_res.stdout,
+            "stderr": run_res.stderr,
+            "detail": "脚本执行失败",
+        }
+
+    version = _save_version_snapshot(
+        project_id=project_id,
+        texture_id=texture_id,
+        version_id=v_id,
+        version_num=v_num,
+        mode="manual_script",
+        prompt_summary=body.summary,
+        annotations=[],
+        script_path=script_path,
+        output_png_path=out_png,
+        diff_png_path=diff_png,
+        stdout_log=(run_res.stdout + "\n" + run_res.stderr).strip(),
+        audit_issues=run_res.audit_issues,
+    )
+    return {"ok": True, "version": version, "diff_stats": run_res.diff_stats}
+
+
+@router.post("/rollback/{version_id}")
+def rollback_version(project_id: str, texture_id: str, version_id: str):
+    _load_project_and_texture(project_id, texture_id)
+    with get_conn() as conn:
+        row = row_to_dict(
+            conn.execute(
+                "SELECT * FROM texture_versions WHERE id = ? AND texture_id = ? AND project_id = ?",
+                (version_id, texture_id, project_id),
+            ).fetchone()
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="目标版本不存在")
+        ts = now_ts()
+        conn.execute(
+            "UPDATE texture_items SET active_version_id = ?, updated_at = ? WHERE id = ?",
+            (version_id, ts, texture_id),
+        )
+        conn.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (ts, project_id))
+    return {"active_version_id": version_id, "version": _serialize_version(row)}

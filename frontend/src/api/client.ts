@@ -1,0 +1,287 @@
+export interface ApiProfile {
+  id: string;
+  name: string;
+  provider: 'openai' | 'gemini';
+  base_url: string;
+  api_key: string;
+  api_key_masked: string;
+  model: string;
+  temperature: number;
+  max_tokens: number;
+  is_default: boolean;
+}
+
+export interface SkillItem {
+  filename: string;
+  enabled: boolean;
+  size: number;
+  content: string;
+}
+
+export interface FontPreset {
+  id: string;
+  name: string;
+  filename: string;
+  recommended_size: number;
+  role: string;
+  description: string;
+  installed: boolean;
+  size_bytes: number;
+}
+
+export interface FontsResponse {
+  fonts_dir: string;
+  presets: FontPreset[];
+  installed: { filename: string; size_bytes: number; is_custom: boolean }[];
+}
+
+export interface UvSlice {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  control_name?: string;
+  ui_file?: string;
+  source?: string;
+}
+
+export interface LangEntry {
+  key: string;
+  zh: string;
+  en: string;
+  category: string;
+}
+
+export interface TextureItem {
+  id: string;
+  project_id: string;
+  rel_path: string;
+  pack_rel_path: string;
+  width: number;
+  height: number;
+  source_kind: 'ui_json' | 'entity_model' | 'textures_ui' | 'other';
+  triage_level: 'must_localize' | 'review_needed' | 'skip_suggested';
+  triage_score: number;
+  triage_reason: string;
+  user_decision: 'auto' | 'include' | 'skip';
+  uv_slices: UvSlice[];
+  manual_uv: UvSlice[];
+  active_version_id: string | null;
+}
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  source_type: string;
+  source_filename: string;
+  texture_count: number;
+  localized_count: number;
+  lang_count: number;
+  stats: Record<string, number>;
+  updated_at: number;
+}
+
+export interface ProjectDetail extends ProjectSummary {
+  root_dir: string;
+  diagnostics: string[];
+  lang_entries: LangEntry[];
+  textures: TextureItem[];
+}
+
+export interface AnnotationBox {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  comment: string;
+}
+
+export interface TextureVersion {
+  id: string;
+  texture_id: string;
+  project_id: string;
+  version_num: number;
+  mode: 'initial' | 'refine' | 'manual_script' | 'rollback';
+  prompt_summary: string;
+  annotations: { x: number; y: number; w: number; h: number; comment: string }[];
+  script_code: string;
+  stdout_log: string;
+  audit_issues: string[];
+  created_at: number;
+}
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, init);
+  if (!resp.ok) {
+    let msg = `HTTP ${resp.status}`;
+    try {
+      const data = await resp.json();
+      msg = data.detail || data.message || msg;
+    } catch {
+      msg = await resp.text().catch(() => msg);
+    }
+    throw new Error(msg);
+  }
+  return resp.json();
+}
+
+export const api = {
+  // Profiles
+  listProfiles: () => req<ApiProfile[]>('/api/profiles'),
+  createProfile: (body: Omit<ApiProfile, 'id' | 'api_key_masked'>) =>
+    req<ApiProfile>('/api/profiles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  updateProfile: (id: string, body: Partial<ApiProfile>) =>
+    req<ApiProfile>(`/api/profiles/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  deleteProfile: (id: string) => req(`/api/profiles/${id}`, { method: 'DELETE' }),
+  testProfile: (id: string) =>
+    req<{ ok: boolean; reply: string }>(`/api/profiles/${id}/test`, { method: 'POST' }),
+
+  // Skills
+  listSkills: () => req<SkillItem[]>('/api/skills'),
+  saveSkill: (filename: string, content: string, enabled = true) =>
+    req<SkillItem>('/api/skills', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename, content, enabled }),
+    }),
+  uploadSkill: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return req<SkillItem>('/api/skills/upload', { method: 'POST', body: fd });
+  },
+  toggleSkill: (filename: string, enabled: boolean) =>
+    req(`/api/skills/${encodeURIComponent(filename)}/toggle`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteSkill: (filename: string) =>
+    req(`/api/skills/${encodeURIComponent(filename)}`, { method: 'DELETE' }),
+
+  // Fonts
+  listFonts: () => req<FontsResponse>('/api/fonts'),
+  uploadFont: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return req('/api/fonts/upload', { method: 'POST', body: fd });
+  },
+  downloadPresetFont: (presetId: string) =>
+    req(`/api/fonts/presets/${encodeURIComponent(presetId)}/download`, { method: 'POST' }),
+  downloadAllFonts: () => req('/api/fonts/presets/download-all', { method: 'POST' }),
+  fontPreviewUrl: (filename: string, size: number) =>
+    `/api/fonts/preview?filename=${encodeURIComponent(filename)}&size=${size}`,
+
+  // Projects
+  listProjects: () => req<ProjectSummary[]>('/api/projects'),
+  getProject: (id: string) => req<ProjectDetail>(`/api/projects/${id}`),
+  deleteProject: (id: string) => req(`/api/projects/${id}`, { method: 'DELETE' }),
+  importArchive: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return req<ProjectDetail>('/api/projects/import-archive', { method: 'POST', body: fd });
+  },
+  importDirectory: (directory_path: string, name?: string) =>
+    req<ProjectDetail>('/api/projects/import-directory', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ directory_path, name }),
+    }),
+  updateDecision: (projectId: string, textureId: string, user_decision: 'auto' | 'include' | 'skip') =>
+    req(`/api/projects/${projectId}/textures/${textureId}/decision`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_decision }),
+    }),
+  saveManualUv: (projectId: string, textureId: string, slices: UvSlice[]) =>
+    req(`/api/projects/${projectId}/textures/${textureId}/manual-uv`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slices }),
+    }),
+  runVisionTriage: (projectId: string, textureIds?: string[], profileId?: string) =>
+    req<{ updated: { id: string; triage_level: string; reason: string }[] }>(
+      `/api/projects/${projectId}/vision-triage`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ texture_ids: textureIds, profile_id: profileId }),
+      }
+    ),
+  originalImageUrl: (projectId: string, textureId: string) =>
+    `/api/projects/${projectId}/textures/${textureId}/original.png`,
+  exportUrl: (projectId: string, mode: 'full_mcaddon' | 'full_zip' | 'override_mcpack') =>
+    `/api/projects/${projectId}/export?mode=${mode}`,
+
+  // Workbench
+  listVersions: (projectId: string, textureId: string) =>
+    req<TextureVersion[]>(`/api/projects/${projectId}/textures/${textureId}/versions`),
+  versionImageUrl: (projectId: string, textureId: string, versionId: string) =>
+    `/api/projects/${projectId}/textures/${textureId}/versions/${versionId}/image.png`,
+  versionDiffUrl: (projectId: string, textureId: string, versionId: string) =>
+    `/api/projects/${projectId}/textures/${textureId}/versions/${versionId}/diff.png`,
+  generate: (
+    projectId: string,
+    textureId: string,
+    body: { user_instruction: string; lang_keys?: string[]; profile_id?: string }
+  ) =>
+    req<{
+      ok: boolean;
+      version?: TextureVersion;
+      script_code?: string;
+      stderr?: string;
+      stdout?: string;
+      detail?: string;
+    }>(`/api/projects/${projectId}/textures/${textureId}/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  refine: (
+    projectId: string,
+    textureId: string,
+    body: {
+      annotations: { x: number; y: number; w: number; h: number; comment: string }[];
+      extra_instruction: string;
+      current_script?: string;
+      profile_id?: string;
+    }
+  ) =>
+    req<{
+      ok: boolean;
+      version?: TextureVersion;
+      script_code?: string;
+      stderr?: string;
+      detail?: string;
+    }>(`/api/projects/${projectId}/textures/${textureId}/refine`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  runScript: (projectId: string, textureId: string, script_code: string, summary = '手动修改脚本执行') =>
+    req<{
+      ok: boolean;
+      version?: TextureVersion;
+      script_code?: string;
+      stderr?: string;
+      stdout?: string;
+      detail?: string;
+    }>(`/api/projects/${projectId}/textures/${textureId}/run-script`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ script_code, summary }),
+    }),
+  rollback: (projectId: string, textureId: string, versionId: string) =>
+    req<{ active_version_id: string; version: TextureVersion }>(
+      `/api/projects/${projectId}/textures/${textureId}/rollback/${versionId}`,
+      { method: 'POST' }
+    ),
+};

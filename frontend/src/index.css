@@ -1,0 +1,39 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+}
+
+.pixelated {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.checker-bg {
+  background-color: #181b23;
+  background-image:
+    linear-gradient(45deg, #222633 25%, transparent 25%),
+    linear-gradient(-45deg, #222633 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #222633 75%),
+    linear-gradient(-45deg, transparent 75%, #222633 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #2f3545;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #464f66;
+}

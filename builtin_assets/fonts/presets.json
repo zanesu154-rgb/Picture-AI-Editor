@@ -1,0 +1,52 @@
+[
+  {
+    "id": "fusion-pixel-8px",
+    "name": "Fusion Pixel 8px Proportional (简体中文)",
+    "filename": "fusion-pixel-8px-proportional-zh_hans.ms.bitmap.ttf",
+    "recommended_size": 8,
+    "role": "tiny_label",
+    "description": "8px 极小像素字体，适合超紧凑数值标签与微型按钮",
+    "download_urls": [
+      "https://github.com/TakWolf/fusion-pixel-font/releases/latest/download/fusion-pixel-font-8px-proportional-ttf-v2025.08.16.zip",
+      "https://cdn.jsdelivr.net/gh/TakWolf/fusion-pixel-font@master/build/fusion-pixel-8px-proportional-zh_hans.ttf"
+    ],
+    "archive_match": "8px-proportional-zh_hans"
+  },
+  {
+    "id": "fusion-pixel-10px",
+    "name": "Fusion Pixel 10px Proportional (简体中文)",
+    "filename": "fusion-pixel-10px-proportional-zh_hans.ttf",
+    "recommended_size": 10,
+    "role": "body",
+    "description": "10px 比例像素字体，MCBE 图鉴正文与属性标签主力字体（lh=11）",
+    "download_urls": [
+      "https://github.com/TakWolf/fusion-pixel-font/releases/latest/download/fusion-pixel-font-10px-proportional-ttf-v2025.08.16.zip"
+    ],
+    "archive_match": "10px-proportional-zh_hans"
+  },
+  {
+    "id": "fusion-pixel-12px",
+    "name": "Fusion Pixel 12px Monospaced (简体中文)",
+    "filename": "fusion-pixel-12px-monospaced-zh_hans.ttf",
+    "recommended_size": 12,
+    "role": "title",
+    "description": "12px 等宽像素字体，MCBE 图鉴标题与大纲标题主力字体（支持 2x/3x 整数缩放）",
+    "download_urls": [
+      "https://github.com/TakWolf/fusion-pixel-font/releases/latest/download/fusion-pixel-font-12px-monospaced-ttf-v2025.08.16.zip"
+    ],
+    "archive_match": "12px-monospaced-zh_hans"
+  },
+  {
+    "id": "unifont",
+    "name": "GNU Unifont 16px (全字符集)",
+    "filename": "unifont-16.0.04.ttf",
+    "recommended_size": 16,
+    "role": "fallback",
+    "description": "16px GNU Unifont，适合大号标题、特殊符号及冷僻字兜底",
+    "download_urls": [
+      "https://unifoundry.com/pub/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf",
+      "https://ftp.gnu.org/gnu/unifont/unifont-16.0.04/unifont-16.0.04.otf"
+    ],
+    "archive_match": "unifont"
+  }
+]
