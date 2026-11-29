@@ -66,17 +66,27 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
   }, [open, projectId, identifier]);
 
   const pageCount = bundle?.nav.page_count || 1;
-  const catCount = Math.max(1, bundle?.nav.category_counts[String(pageIdx)] ?? 1);
-  const entryCount = Math.max(1, bundle?.nav.entry_counts[`${pageIdx}:${categoryIdx}`] ?? 8);
+  const catCount = bundle?.nav.category_counts[String(pageIdx)] ?? 0;
+  const entryCount = bundle?.nav.entry_counts[`${pageIdx}:${categoryIdx}`] ?? 0;
 
-  // Clamp indices when switching page/category
+  // Clamp indices and focusState when switching page/category
   useEffect(() => {
-    if (categoryIdx >= catCount) setCategoryIdx(0);
-  }, [pageIdx, catCount, categoryIdx]);
+    if (catCount === 0) {
+      setCategoryIdx(0);
+      if (focusState > 0) setFocusState(0);
+    } else if (categoryIdx >= catCount) {
+      setCategoryIdx(0);
+    }
+  }, [pageIdx, catCount, categoryIdx, focusState]);
 
   useEffect(() => {
-    if (entryIdx >= entryCount) setEntryIdx(0);
-  }, [pageIdx, categoryIdx, entryCount, entryIdx]);
+    if (entryCount === 0) {
+      setEntryIdx(0);
+      if (focusState === 2) setFocusState(catCount > 0 ? 1 : 0);
+    } else if (entryIdx >= entryCount) {
+      setEntryIdx(0);
+    }
+  }, [pageIdx, categoryIdx, entryCount, entryIdx, focusState, catCount]);
 
   // In-game directional & action handlers (WASD / Arrows / Enter / Back)
   const moveLeft = useCallback(() => {
@@ -94,36 +104,40 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
       setPageIdx((p) => (p + 1) % pageCount);
       setCategoryIdx(0);
       setEntryIdx(0);
-    } else {
-      setFocusState((f) => Math.min(2, f + 1));
+    } else if (focusState === 1 && entryCount > 0) {
+      setFocusState(2);
     }
-  }, [focusState, pageCount]);
+  }, [focusState, pageCount, entryCount]);
 
   const moveUp = useCallback(() => {
     if (focusState === 1) {
-      setCategoryIdx((c) => (c - 1 + catCount) % catCount);
-      setEntryIdx(0);
-    } else if (focusState === 2) {
-      setEntryIdx((e) => (e - 1 + entryCount) % entryCount);
-    } else {
-      setFocusState(1);
+      if (categoryIdx <= 0) {
+        // Reaching top of category list moves focus back up to top tab bar (matches in-game behavior)
+        setFocusState(0);
+      } else {
+        setCategoryIdx((c) => c - 1);
+        setEntryIdx(0);
+      }
+    } else if (focusState === 2 && entryCount > 0) {
+      setEntryIdx((e) => Math.max(0, e - 1));
     }
-  }, [focusState, catCount, entryCount]);
+  }, [focusState, categoryIdx, entryCount]);
 
   const moveDown = useCallback(() => {
     if (focusState === 0) {
-      setFocusState(1);
+      if (catCount > 0) setFocusState(1);
     } else if (focusState === 1) {
-      setCategoryIdx((c) => (c + 1) % catCount);
+      setCategoryIdx((c) => Math.min(Math.max(0, catCount - 1), c + 1));
       setEntryIdx(0);
-    } else {
-      setEntryIdx((e) => (e + 1) % entryCount);
+    } else if (focusState === 2 && entryCount > 0) {
+      setEntryIdx((e) => Math.min(entryCount - 1, e + 1));
     }
   }, [focusState, catCount, entryCount]);
 
   const actionEnter = useCallback(() => {
-    setFocusState((f) => Math.min(2, f + 1));
-  }, []);
+    if (focusState === 0 && catCount > 0) setFocusState(1);
+    else if (focusState === 1 && entryCount > 0) setFocusState(2);
+  }, [focusState, catCount, entryCount]);
 
   const actionBack = useCallback(() => {
     setFocusState((f) => Math.max(0, f - 1));
@@ -621,19 +635,20 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
                     <div className="mb-1 flex justify-between text-[11px] text-slate-400">
                       <span>分类 (v.category_idx)</span>
                       <span className="font-mono text-amber-300">
-                        {categoryIdx} / {catCount - 1}
+                        {catCount > 0 ? `${categoryIdx} / ${catCount - 1}` : '无分类'}
                       </span>
                     </div>
                     <input
                       type="range"
                       min={0}
                       max={Math.max(0, catCount - 1)}
+                      disabled={catCount <= 1}
                       value={categoryIdx}
                       onChange={(e) => {
                         setCategoryIdx(parseInt(e.target.value, 10));
                         setEntryIdx(0);
                       }}
-                      className="w-full accent-amber-500"
+                      className="w-full accent-amber-500 disabled:opacity-30"
                     />
                   </div>
 
@@ -641,16 +656,17 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
                     <div className="mb-1 flex justify-between text-[11px] text-slate-400">
                       <span>条目 (v.entry_idx)</span>
                       <span className="font-mono text-amber-300">
-                        {entryIdx} / {entryCount - 1}
+                        {entryCount > 0 ? `${entryIdx} / ${entryCount - 1}` : '当前页无子条目'}
                       </span>
                     </div>
                     <input
                       type="range"
                       min={0}
                       max={Math.max(0, entryCount - 1)}
+                      disabled={entryCount <= 1}
                       value={entryIdx}
                       onChange={(e) => setEntryIdx(parseInt(e.target.value, 10))}
-                      className="w-full accent-amber-500"
+                      className="w-full accent-amber-500 disabled:opacity-30"
                     />
                   </div>
                 </div>
