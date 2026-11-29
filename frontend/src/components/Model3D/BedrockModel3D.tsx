@@ -8,6 +8,7 @@ interface Props {
   textureUrl: string;
   height?: number;
   autoRotateDefault?: boolean;
+  embedded?: boolean;
 }
 
 const DEG2RAD = Math.PI / 180;
@@ -120,6 +121,7 @@ export function BedrockModel3D({
   textureUrl,
   height = 460,
   autoRotateDefault = true,
+  embedded = false,
 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [autoRotate, setAutoRotate] = useState(autoRotateDefault);
@@ -135,13 +137,14 @@ export function BedrockModel3D({
     const host = hostRef.current;
     if (!host) return;
 
-    const width = host.clientWidth || 640;
+    const width = host.clientWidth || 320;
+    const effH = embedded ? host.clientHeight || 240 : height;
     const scene = new THREE.Scene();
 
-    const camera = new THREE.PerspectiveCamera(38, width / height, 0.1, 1000);
+    const camera = new THREE.PerspectiveCamera(38, width / effH, 0.1, 1000);
     const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(width, height);
+    renderer.setSize(width, effH);
     host.innerHTML = '';
     host.appendChild(renderer.domElement);
 
@@ -255,7 +258,13 @@ export function BedrockModel3D({
   }, [geometry, textureUrl, height]);
 
   return (
-    <div className="relative overflow-hidden rounded-xl border border-slate-800 bg-gradient-to-b from-[#1f1330] to-[#11131d]">
+    <div
+      className={
+        embedded
+          ? 'relative h-full w-full overflow-hidden'
+          : 'relative overflow-hidden rounded-xl border border-slate-800 bg-gradient-to-b from-[#1f1330] to-[#11131d]'
+      }
+    >
       <div
         ref={hostRef}
         onPointerDown={(e) => {
@@ -277,37 +286,42 @@ export function BedrockModel3D({
           dragRef.current = null;
         }}
         onWheel={(e) => {
+          if (embedded) return;
           e.preventDefault();
           const factor = e.deltaY > 0 ? 1.12 : 1 / 1.12;
           orbitRef.current.dist = Math.max(4, Math.min(250, orbitRef.current.dist * factor));
         }}
-        style={{ height, touchAction: 'none' }}
+        style={{ height: embedded ? '100%' : height, touchAction: 'none' }}
         className="w-full cursor-grab active:cursor-grabbing"
       />
 
-      <div className="pointer-events-none absolute left-3 top-3 rounded bg-black/50 px-2.5 py-1 text-[11px] text-slate-300 backdrop-blur-xs">
-        {geometry.identifier} · 拖拽旋转 3D 视角 · 滚轮缩放
-      </div>
+      {!embedded && (
+        <>
+          <div className="pointer-events-none absolute left-3 top-3 rounded bg-black/50 px-2.5 py-1 text-[11px] text-slate-300 backdrop-blur-xs">
+            {geometry.identifier} · 拖拽旋转 3D 视角 · 滚轮缩放
+          </div>
 
-      <div className="absolute right-3 top-3 flex items-center gap-1.5">
-        <button
-          onClick={() => setAutoRotate((v) => !v)}
-          className="flex items-center gap-1 rounded bg-black/60 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-black/80"
-        >
-          {autoRotate ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-          {autoRotate ? '暂停旋转' : '自动旋转'}
-        </button>
-        <button
-          onClick={() => {
-            orbitRef.current.yaw = 0.55;
-            orbitRef.current.pitch = 0.28;
-          }}
-          className="rounded bg-black/60 p-1.5 text-slate-200 hover:bg-black/80"
-          title="重置 3D 视角"
-        >
-          <RotateCcw className="h-3 w-3" />
-        </button>
-      </div>
+          <div className="absolute right-3 top-3 flex items-center gap-1.5">
+            <button
+              onClick={() => setAutoRotate((v) => !v)}
+              className="flex items-center gap-1 rounded bg-black/60 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-black/80"
+            >
+              {autoRotate ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+              {autoRotate ? '暂停旋转' : '自动旋转'}
+            </button>
+            <button
+              onClick={() => {
+                orbitRef.current.yaw = 0.55;
+                orbitRef.current.pitch = 0.28;
+              }}
+              className="rounded bg-black/60 p-1.5 text-slate-200 hover:bg-black/80"
+              title="重置 3D 视角"
+            >
+              <RotateCcw className="h-3 w-3" />
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 }

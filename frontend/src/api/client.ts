@@ -174,6 +174,7 @@ export interface InteractiveGuidebookBundle {
       >;
     }
   >;
+  geometries_3d?: Record<string, BedrockGeo3D>;
   nav: {
     page_count: number;
     category_counts: Record<string, number>;

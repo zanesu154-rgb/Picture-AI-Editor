@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.mcbe.jsonc import parse_jsonc
+from backend.mcbe.model3d_extractor import _extract_full_3d_geo
 
 _PAGE_EQ_RE = re.compile(r"v\.page_idx\s*==\s*(\d+)")
 _CAT_EQ_RE = re.compile(r"v\.category_idx\s*==\s*(\d+)")
@@ -25,12 +26,31 @@ def _norm_tex(s: str) -> str:
     return t
 
 
-def _parse_geo_hierarchy(geo_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Extract full bone hierarchy (parent, pivot, rotation, cubes) per geometry id."""
-    out: dict[str, dict[str, Any]] = {}
+def _is_3d_geo(g: dict[str, Any]) -> bool:
+    """Return True if the geometry contains real 3D volume cubes (size_z > 0.05)."""
+    for bone in g.get("bones") or []:
+        if not isinstance(bone, dict):
+            continue
+        for cube in bone.get("cubes") or []:
+            if not isinstance(cube, dict):
+                continue
+            size = cube.get("size")
+            if isinstance(size, list) and len(size) == 3:
+                try:
+                    if abs(float(size[2])) > 0.05:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+    return False
+
+
+def _parse_geo_hierarchy(geo_data: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Extract 2D plane bone hierarchies AND full 3D BedrockGeo3D models per geometry id."""
+    out_2d: dict[str, dict[str, Any]] = {}
+    out_3d: dict[str, dict[str, Any]] = {}
     geos = geo_data.get("minecraft:geometry")
     if not isinstance(geos, list):
-        return out
+        return out_2d, out_3d
     for g in geos:
         if not isinstance(g, dict):
             continue
@@ -39,6 +59,11 @@ def _parse_geo_hierarchy(geo_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
             continue
         gid = str(desc.get("identifier", "")).strip()
         if not gid:
+            continue
+        if _is_3d_geo(g):
+            full_3d = _extract_full_3d_geo(geo_data, gid)
+            if full_3d:
+                out_3d[gid] = full_3d
             continue
         tw = int(desc.get("texture_width") or 64)
         th = int(desc.get("texture_height") or 64)
@@ -123,8 +148,8 @@ def _parse_geo_hierarchy(geo_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
                 "cubes": cubes_out,
             }
         if bones_out:
-            out[gid] = {"tw": tw, "th": th, "bones": bones_out}
-    return out
+            out_2d[gid] = {"tw": tw, "th": th, "bones": bones_out}
+    return out_2d, out_3d
 
 
 def _find_candidate_attachables(root_dir: Path) -> list[dict[str, Any]]:
@@ -376,8 +401,9 @@ def extract_interactive_guidebook(
                     if "position" in bprops:
                         entry["position"] = bprops["position"]
 
-    # 4. Parse only the referenced .geo.json files
+    # 4. Parse only the referenced .geo.json files (separating 2D UI planes from 3D models)
     geo_data: dict[str, dict[str, Any]] = {}
+    geo_data_3d: dict[str, dict[str, Any]] = {}
     if used_geo_ids:
         for p in root_dir.rglob("*.geo.json"):
             txt = p.read_text(encoding="utf-8", errors="replace")
@@ -385,10 +411,13 @@ def extract_interactive_guidebook(
                 continue
             res = parse_jsonc(txt)
             if isinstance(res.data, dict):
-                parsed = _parse_geo_hierarchy(res.data)
-                for gid, gval in parsed.items():
+                parsed_2d, parsed_3d = _parse_geo_hierarchy(res.data)
+                for gid, gval in parsed_2d.items():
                     if gid in used_geo_ids:
                         geo_data[gid] = gval
+                for gid, gval in parsed_3d.items():
+                    if gid in used_geo_ids:
+                        geo_data_3d[gid] = gval
 
     return {
         "identifier": ident,
@@ -396,6 +425,7 @@ def extract_interactive_guidebook(
         "render_controllers": resolved_rcs,
         "bone_animations": ui_bone_anims,
         "geometries": geo_data,
+        "geometries_3d": geo_data_3d,
         "nav": {
             "page_count": max(1, page_max + 1),
             "category_counts": cat_counts,

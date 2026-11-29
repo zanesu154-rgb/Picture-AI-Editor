@@ -11,8 +11,9 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { api, InteractiveGuidebookBundle } from '../../api/client';
+import { api, BedrockGeo3D, InteractiveGuidebookBundle } from '../../api/client';
 import { evalMolang, evalPartVisibility, MolangVars } from '../../utils/molang';
+import { BedrockModel3D } from '../Model3D/BedrockModel3D';
 
 interface Props {
   open: boolean;
@@ -438,6 +439,47 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     setActiveTexIds(Array.from(usedTexMap.values()));
   }, [bundle, vars, imgTick, loadTextureImage]);
 
+  // Detect any active 3D skeletal model (e.g., rotating mob entity in the center showcase window)
+  const active3d = useMemo<{ geo: BedrockGeo3D; texUrl: string } | null>(() => {
+    if (!bundle || !bundle.geometries_3d) return null;
+    const baseVars: MolangVars = {
+      'v.show_guidebook': 1,
+      'v.show_item': 0,
+      'c.is_first_person': 1,
+      'v.page_idx': pageIdx,
+      'v.category_idx': categoryIdx,
+      'v.entry_idx': entryIdx,
+      'v.focus_state': focusState,
+      'v.category_list_size': catCount,
+      'v.entries_list_size': entryCount,
+    };
+    for (const rc of bundle.render_controllers) {
+      if (!evalMolang(rc.condition, baseVars)) continue;
+      const mGeo = ARRAY_ACCESS_RE.exec(rc.geometry.trim());
+      const geoId = mGeo
+        ? (rc.geo_arrays[mGeo[1]]?.[Math.max(0, Math.floor(evalMolang(mGeo[2], baseVars)))] || '')
+        : rc.geometry.trim();
+      const geo3d = bundle.geometries_3d[geoId];
+      if (!geo3d) continue;
+
+      const texExpr = rc.textures[0] || '';
+      const mTex = ARRAY_ACCESS_RE.exec(texExpr.trim());
+      const texKey = mTex
+        ? (rc.tex_arrays[mTex[1]]?.[Math.max(0, Math.floor(evalMolang(mTex[2], baseVars)))] || '')
+        : texExpr.toLowerCase().startsWith('texture.')
+          ? texExpr.slice('texture.'.length)
+          : texExpr.trim();
+      const tInfo = bundle.textures[texKey];
+      if (!tInfo) continue;
+      const isLoc = Boolean(useLocalized && tInfo.active_version_id);
+      const texUrl = isLoc
+        ? api.versionImageUrl(projectId, tInfo.id, tInfo.active_version_id!)
+        : api.originalImageUrl(projectId, tInfo.id);
+      return { geo: geo3d, texUrl };
+    }
+    return null;
+  }, [bundle, pageIdx, categoryIdx, entryIdx, focusState, catCount, entryCount, useLocalized, projectId]);
+
   if (!open) return null;
 
   return (
@@ -495,11 +537,27 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
             <>
               {/* 16:9 Live Game Screen */}
               <div className="flex flex-1 flex-col items-center">
-                <canvas
-                  ref={canvasRef}
-                  className="pixelated w-full max-w-[820px] rounded-xl border border-purple-500/40 shadow-2xl"
-                  style={{ aspectRatio: '16 / 9' }}
-                />
+                <div className="relative w-full max-w-[820px]" style={{ aspectRatio: '16 / 9' }}>
+                  <canvas
+                    ref={canvasRef}
+                    className="pixelated h-full w-full rounded-xl border border-purple-500/40 shadow-2xl"
+                  />
+                  {active3d && (
+                    <div
+                      className="absolute z-20"
+                      style={{ left: '34%', top: '21%', width: '32%', height: '44%' }}
+                      title="3D 生物实体（可拖拽旋转）"
+                    >
+                      <BedrockModel3D
+                        key={active3d.geo.identifier + active3d.texUrl}
+                        geometry={active3d.geo}
+                        textureUrl={active3d.texUrl}
+                        embedded
+                        autoRotateDefault
+                      />
+                    </div>
+                  )}
+                </div>
 
                 {/* Active textures strip — click to jump straight to editor */}
                 <div className="mt-3 w-full max-w-[820px] rounded-lg border border-slate-800 bg-[#161926] p-2.5">
