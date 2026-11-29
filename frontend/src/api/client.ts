@@ -181,6 +181,28 @@ export interface InteractiveGuidebookBundle {
   };
 }
 
+export interface BedrockGeo3D {
+  identifier: string;
+  texture_width: number;
+  texture_height: number;
+  bones: {
+    name: string;
+    parent: string | null;
+    pivot: [number, number, number];
+    rotation: [number, number, number];
+    cubes: {
+      origin: [number, number, number];
+      size: [number, number, number];
+      inflate: number;
+      mirror: boolean;
+      pivot?: [number, number, number];
+      rotation?: [number, number, number];
+      uv_box?: [number, number];
+      uv_faces?: Record<string, { uv: [number, number]; uv_size: [number, number] }>;
+    }[];
+  }[];
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, init);
   if (!resp.ok) {
@@ -298,6 +320,11 @@ export const api = {
     req<{ supported: boolean; bundle: InteractiveGuidebookBundle | null }>(
       `/api/projects/${projectId}/interactive-guidebook${identifier ? `?identifier=${encodeURIComponent(identifier)}` : ''}`
     ),
+  getTextureModel3D: (projectId: string, textureId: string) =>
+    req<{
+      supported: boolean;
+      model: { entity_id: string; geometry: BedrockGeo3D; sibling_textures: Record<string, string> } | null;
+    }>(`/api/projects/${projectId}/textures/${textureId}/model3d`),
   exportUrl: (projectId: string, mode: 'full_mcaddon' | 'full_zip' | 'override_mcpack') =>
     `/api/projects/${projectId}/export?mode=${mode}`,
 

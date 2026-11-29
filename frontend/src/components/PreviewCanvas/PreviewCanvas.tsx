@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Box,
   Columns2,
   Crosshair,
   Eraser,
@@ -20,9 +21,10 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { AnnotationBox, api, TextureItem, TextureVersion, UvSlice } from '../../api/client';
+import { AnnotationBox, api, BedrockGeo3D, TextureItem, TextureVersion, UvSlice } from '../../api/client';
+import { BedrockModel3D } from '../Model3D/BedrockModel3D';
 
-type ViewMode = 'side_by_side' | 'diff_overlay' | 'uv_cards';
+type ViewMode = 'side_by_side' | 'diff_overlay' | 'uv_cards' | 'model_3d';
 type CanvasTool = 'pan' | 'annotate' | 'brush';
 type BrushSubTool = 'pencil' | 'eraser' | 'eyedropper';
 
@@ -386,6 +388,21 @@ export function PreviewCanvas({
   const [origImgEl, setOrigImgEl] = useState<HTMLImageElement | null>(null);
   const [locImgEl, setLocImgEl] = useState<HTMLImageElement | null>(null);
   const [backdropImgEl, setBackdropImgEl] = useState<HTMLImageElement | null>(null);
+
+  // Lazy-loaded 3D skeletal model for entity / floating book textures
+  const [model3d, setModel3d] = useState<{ entity_id: string; geometry: BedrockGeo3D } | null>(null);
+  const [model3dLoading, setModel3dLoading] = useState(false);
+  const [model3dUseLoc, setModel3dUseLoc] = useState(true);
+
+  useEffect(() => {
+    if (viewMode !== 'model_3d' || !texture) return;
+    setModel3dLoading(true);
+    api
+      .getTextureModel3D(projectId, texture.id)
+      .then((res) => setModel3d(res.supported && res.model ? res.model : null))
+      .catch(() => setModel3d(null))
+      .finally(() => setModel3dLoading(false));
+  }, [viewMode, projectId, texture?.id]);
 
   const origUrl = texture ? api.originalImageUrl(projectId, texture.id) : '';
   const locUrl =
@@ -960,6 +977,14 @@ export function PreviewCanvas({
             >
               <Monitor className="h-3.5 w-3.5" /> 游戏内 / UV ({effectiveSlices.length})
             </button>
+            <button
+              onClick={() => setViewMode('model_3d')}
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
+                viewMode === 'model_3d' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Box className="h-3.5 w-3.5" /> 3D 模型
+            </button>
           </div>
 
           {viewMode === 'side_by_side' && locUrl && (
@@ -1256,7 +1281,52 @@ export function PreviewCanvas({
       )}
 
       {/* Main viewport */}
-      {viewMode === 'uv_cards' ? (
+      {viewMode === 'model_3d' ? (
+        <div className="flex-1 space-y-3 overflow-auto p-5">
+          {model3dLoading ? (
+            <div className="flex items-center justify-center py-24 text-xs text-slate-400">
+              <Loader2 className="mr-2 h-4 w-4 animate-spin text-amber-400" />
+              正在解析 3D Bedrock 骨骼模型 (.geo.json)...
+            </div>
+          ) : !model3d ? (
+            <div className="rounded-lg border border-dashed border-slate-700 p-8 text-center text-xs text-slate-400">
+              该贴图未关联到 <code className="text-amber-300">entity/*.json</code> 或{' '}
+              <code className="text-amber-300">attachables/*.json</code> 的 3D 骨骼模型（适合悬浮生物书、生物实体、3D 道具贴图）。
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-[#151822] px-3 py-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="font-medium text-amber-300">3D 实体骨骼预览</span>
+                  <span className="font-mono text-[11px] text-slate-400">{model3d.entity_id}</span>
+                </div>
+                <div className="flex items-center gap-1 rounded bg-[#0d1017] p-0.5 text-[11px]">
+                  <button
+                    onClick={() => setModel3dUseLoc(false)}
+                    className={`rounded px-2.5 py-0.5 ${!model3dUseLoc ? 'bg-slate-700 font-medium text-white' : 'text-slate-400'}`}
+                  >
+                    原图贴图
+                  </button>
+                  <button
+                    onClick={() => setModel3dUseLoc(true)}
+                    disabled={!locUrl}
+                    className={`rounded px-2.5 py-0.5 ${
+                      model3dUseLoc && locUrl ? 'bg-emerald-500 font-semibold text-slate-950' : 'text-slate-400 disabled:opacity-40'
+                    }`}
+                  >
+                    汉化贴图
+                  </button>
+                </div>
+              </div>
+              <BedrockModel3D
+                geometry={model3d.geometry}
+                textureUrl={model3dUseLoc && locUrl ? locUrl : origUrl}
+                height={520}
+              />
+            </>
+          )}
+        </div>
+      ) : viewMode === 'uv_cards' ? (
         <div className="flex-1 space-y-4 overflow-auto p-5">
           {effectiveSlices.length === 0 ? (
             <div className="rounded-lg border border-dashed border-slate-700 p-8 text-center text-xs text-slate-400">

@@ -74,10 +74,22 @@ def _frontend_needs_build() -> bool:
     return hash_file.read_text(encoding="utf-8").strip() != _frontend_src_hash()
 
 
+def _pkg_json_hash() -> str:
+    import hashlib
+
+    pkg = FRONTEND_DIR / "package.json"
+    return hashlib.sha256(pkg.read_bytes()).hexdigest() if pkg.exists() else ""
+
+
 def ensure_frontend_built(npm_cmd: str, dev_mode: bool) -> None:
-    if not (FRONTEND_DIR / "node_modules").exists():
+    nm = FRONTEND_DIR / "node_modules"
+    pkg_hash_file = nm / ".pkg_hash"
+    cur_pkg_hash = _pkg_json_hash()
+    if not nm.exists() or not pkg_hash_file.exists() or pkg_hash_file.read_text(encoding="utf-8").strip() != cur_pkg_hash:
         print("[setup] Installing frontend dependencies (npm install)...")
         subprocess.run([npm_cmd, "install"], cwd=str(FRONTEND_DIR), check=True)
+        nm.mkdir(parents=True, exist_ok=True)
+        pkg_hash_file.write_text(cur_pkg_hash, encoding="utf-8")
     if not dev_mode and _frontend_needs_build():
         print("[setup] Building React frontend (npm run build)...")
         subprocess.run([npm_cmd, "run", "build"], cwd=str(FRONTEND_DIR), check=True)

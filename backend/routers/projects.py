@@ -430,6 +430,28 @@ def get_interactive_guidebook(project_id: str, identifier: str | None = Query(No
     return {"supported": True, "bundle": bundle}
 
 
+@router.get("/{project_id}/textures/{texture_id}/model3d")
+def get_texture_model3d(project_id: str, texture_id: str):
+    """Return full 3D Bedrock `.geo.json` skeletal model for an entity/book texture."""
+    from backend.mcbe.model3d_extractor import find_3d_model_for_texture
+
+    with get_conn() as conn:
+        proj = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        tex = row_to_dict(
+            conn.execute(
+                "SELECT * FROM texture_items WHERE id = ? AND project_id = ?",
+                (texture_id, project_id),
+            ).fetchone()
+        )
+    if not proj or not tex:
+        raise HTTPException(status_code=404, detail="贴图不存在")
+
+    model = find_3d_model_for_texture(Path(proj["root_dir"]), tex["pack_rel_path"])
+    if not model:
+        return {"supported": False, "model": None}
+    return {"supported": True, "model": model}
+
+
 @router.get("/{project_id}/export")
 def export_project(
     project_id: str,
