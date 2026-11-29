@@ -17,13 +17,15 @@ import { evalMolang, evalPartVisibility, MolangVars } from '../../utils/molang';
 interface Props {
   open: boolean;
   projectId: string;
+  identifier?: string | null;
+  displayName?: string;
   onClose: () => void;
   onJumpToTexture: (textureId: string) => void;
 }
 
 const ARRAY_ACCESS_RE = /^(Array\.[\w]+)\[(.+)\]$/;
 
-export function InteractiveSimulator({ open, projectId, onClose, onJumpToTexture }: Props) {
+export function InteractiveSimulator({ open, projectId, identifier, displayName, onClose, onJumpToTexture }: Props) {
   const [bundle, setBundle] = useState<InteractiveGuidebookBundle | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -46,7 +48,7 @@ export function InteractiveSimulator({ open, projectId, onClose, onJumpToTexture
     setError('');
     imgCacheRef.current.clear();
     api
-      .getInteractiveGuidebook(projectId)
+      .getInteractiveGuidebook(projectId, identifier)
       .then((res) => {
         if (!res.supported || !res.bundle) {
           setError('当前附加包未检测到可交互的 attachable 图鉴模型。');
@@ -61,7 +63,7 @@ export function InteractiveSimulator({ open, projectId, onClose, onJumpToTexture
       })
       .catch((e) => setError((e as Error).message))
       .finally(() => setLoading(false));
-  }, [open, projectId]);
+  }, [open, projectId, identifier]);
 
   const pageCount = bundle?.nav.page_count || 1;
   const catCount = Math.max(1, bundle?.nav.category_counts[String(pageIdx)] ?? 1);
@@ -382,7 +384,7 @@ export function InteractiveSimulator({ open, projectId, onClose, onJumpToTexture
             <Gamepad2 className="h-5 w-5 text-purple-400" />
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
-                游戏内真实交互模拟器 {bundle ? `— ${bundle.identifier}` : ''}
+                游戏内交互模拟 {displayName ? `— 使用「${displayName}」` : bundle ? `— ${bundle.identifier}` : ''}
               </h2>
               <p className="text-[11px] text-slate-400">
                 支持键盘方向键 / WASD 导航、Enter 进入、空格返回，实时执行 render_controllers 与 Molang 显隐动画

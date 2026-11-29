@@ -53,17 +53,25 @@ def ensure_backend_env() -> Path:
     return py
 
 
-def _frontend_needs_build() -> bool:
-    dist_index = FRONTEND_DIR / "dist" / "index.html"
-    if not dist_index.exists():
-        return True
-    dist_mtime = dist_index.stat().st_mtime
+def _frontend_src_hash() -> str:
+    import hashlib
+
+    h = hashlib.sha256()
     src_dir = FRONTEND_DIR / "src"
     if src_dir.exists():
-        for p in src_dir.rglob("*"):
-            if p.is_file() and p.stat().st_mtime > dist_mtime:
-                return True
-    return False
+        for p in sorted(src_dir.rglob("*")):
+            if p.is_file():
+                h.update(p.relative_to(FRONTEND_DIR).as_posix().encode("utf-8"))
+                h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def _frontend_needs_build() -> bool:
+    dist_index = FRONTEND_DIR / "dist" / "index.html"
+    hash_file = FRONTEND_DIR / "dist" / ".src_hash"
+    if not dist_index.exists() or not hash_file.exists():
+        return True
+    return hash_file.read_text(encoding="utf-8").strip() != _frontend_src_hash()
 
 
 def ensure_frontend_built(npm_cmd: str, dev_mode: bool) -> None:
@@ -73,6 +81,7 @@ def ensure_frontend_built(npm_cmd: str, dev_mode: bool) -> None:
     if not dev_mode and _frontend_needs_build():
         print("[setup] Building React frontend (npm run build)...")
         subprocess.run([npm_cmd, "run", "build"], cwd=str(FRONTEND_DIR), check=True)
+        (FRONTEND_DIR / "dist" / ".src_hash").write_text(_frontend_src_hash(), encoding="utf-8")
 
 
 def main() -> None:

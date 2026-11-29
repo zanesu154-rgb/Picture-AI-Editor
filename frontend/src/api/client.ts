@@ -290,9 +290,13 @@ export const api = {
     `/api/projects/${projectId}/textures/${textureId}/original.png`,
   thumbImageUrl: (projectId: string, textureId: string) =>
     `/api/projects/${projectId}/textures/${textureId}/thumb.png`,
-  getInteractiveGuidebook: (projectId: string) =>
+  listInteractiveGuidebooks: (projectId: string) =>
+    req<{
+      items: { identifier: string; display_name: string; icon_texture_id: string | null }[];
+    }>(`/api/projects/${projectId}/interactive-guidebooks`),
+  getInteractiveGuidebook: (projectId: string, identifier?: string | null) =>
     req<{ supported: boolean; bundle: InteractiveGuidebookBundle | null }>(
-      `/api/projects/${projectId}/interactive-guidebook`
+      `/api/projects/${projectId}/interactive-guidebook${identifier ? `?identifier=${encodeURIComponent(identifier)}` : ''}`
     ),
   exportUrl: (projectId: string, mode: 'full_mcaddon' | 'full_zip' | 'override_mcpack') =>
     `/api/projects/${projectId}/export?mode=${mode}`,

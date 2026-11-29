@@ -127,19 +127,10 @@ def _parse_geo_hierarchy(geo_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
-def extract_interactive_guidebook(
-    root_dir: Path,
-    tex_lookup: dict[str, dict[str, Any]],
-) -> dict[str, Any] | None:
-    """Find and bundle an interactive attachable guidebook for real-time browser simulation.
-
-    `tex_lookup` maps lowercase normalized `textures/...` (without .png) ->
-    `{"id": texture_id, "pack_rel_path": ..., "width": w, "height": h, "active_version_id": ...}`.
-    """
-    # 1. Locate the best candidate attachable guidebook
-    best_att: dict[str, Any] | None = None
-    best_score = 0
-    for p in root_dir.rglob("*.json"):
+def _find_candidate_attachables(root_dir: Path) -> list[dict[str, Any]]:
+    """Find all attachables that look like interactive guidebooks/menus."""
+    found: list[tuple[int, dict[str, Any]]] = []
+    for p in sorted(root_dir.rglob("*.json")):
         rel = p.relative_to(root_dir).as_posix().lower()
         if "/attachables/" not in f"/{rel}" and not rel.startswith("attachables/"):
             continue
@@ -155,14 +146,81 @@ def extract_interactive_guidebook(
         rcs = desc.get("render_controllers") or []
         texs = desc.get("textures") or {}
         if len(rcs) >= 3 and len(texs) >= 3:
-            ident = str(desc.get("identifier", ""))
-            score = len(rcs) + len(texs) + (100 if any(k in ident.lower() for k in ("guide", "book", "wiki", "codex", "manual")) else 0)
-            if score > best_score:
-                best_score = score
-                best_att = desc
+            ident = str(desc.get("identifier", p.stem))
+            score = len(rcs) + len(texs) + (
+                100 if any(k in ident.lower() for k in ("guide", "book", "wiki", "codex", "manual")) else 0
+            )
+            found.append((score, desc))
+    found.sort(key=lambda x: -x[0])
+    return [d for _, d in found]
 
-    if not best_att:
+
+def list_interactive_guidebook_items(
+    root_dir: Path,
+    tex_lookup: dict[str, dict[str, Any]],
+    lang_entries: list[dict[str, str]],
+) -> list[dict[str, Any]]:
+    """Return lightweight list of triggerable guidebook items with Chinese display name & icon."""
+    lang_by_key = {e.get("key", "").lower(): (e.get("zh") or e.get("en") or "") for e in lang_entries}
+    items: list[dict[str, Any]] = []
+
+    for desc in _find_candidate_attachables(root_dir):
+        ident = str(desc.get("identifier", "guidebook"))
+        short = ident.split(":")[-1]
+        # Resolve friendly Chinese name from .lang
+        display_name = (
+            lang_by_key.get(f"item.{ident}.name".lower())
+            or lang_by_key.get(f"item.{short}.name".lower())
+            or lang_by_key.get(f"item.{ident}".lower())
+            or short
+        )
+        # Strip MCBE § formatting codes
+        display_name = re.sub(r"§[0-9a-zA-Z]", "", display_name).strip() or short
+
+        # Try to find item icon texture
+        icon_tex_id: str | None = None
+        att_tex = desc.get("textures") or {}
+        candidates = []
+        if isinstance(att_tex.get("item"), str):
+            candidates.append(_norm_tex(att_tex["item"]).lower())
+        candidates.append(f"textures/items/{short}".lower())
+        for c in candidates:
+            if c in tex_lookup:
+                icon_tex_id = tex_lookup[c]["id"]
+                break
+        if not icon_tex_id:
+            for k, v in tex_lookup.items():
+                if k.endswith(f"/items/{short.lower()}"):
+                    icon_tex_id = v["id"]
+                    break
+
+        items.append(
+            {
+                "identifier": ident,
+                "display_name": display_name,
+                "icon_texture_id": icon_tex_id,
+            }
+        )
+    return items
+
+
+def extract_interactive_guidebook(
+    root_dir: Path,
+    tex_lookup: dict[str, dict[str, Any]],
+    identifier: str | None = None,
+) -> dict[str, Any] | None:
+    """Find and bundle an interactive attachable guidebook for real-time browser simulation."""
+    candidates = _find_candidate_attachables(root_dir)
+    if not candidates:
         return None
+    best_att: dict[str, Any] | None = None
+    if identifier:
+        for d in candidates:
+            if str(d.get("identifier", "")) == identifier:
+                best_att = d
+                break
+    if best_att is None:
+        best_att = candidates[0]
 
     ident = str(best_att.get("identifier", "guidebook"))
     att_textures: dict[str, str] = best_att.get("textures") or {}

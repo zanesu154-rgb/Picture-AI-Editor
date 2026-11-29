@@ -49,6 +49,14 @@ export default function App() {
   const [showImport, setShowImport] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [showSimulator, setShowSimulator] = useState(false);
+  const [showSimMenu, setShowSimMenu] = useState(false);
+  const [interactiveItems, setInteractiveItems] = useState<
+    { identifier: string; display_name: string; icon_texture_id: string | null }[]
+  >([]);
+  const [activeSimItem, setActiveSimItem] = useState<{
+    identifier: string;
+    display_name: string;
+  } | null>(null);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -81,6 +89,17 @@ export default function App() {
       setSelectedTexId(null);
     }
   }, []);
+
+  useEffect(() => {
+    if (!project?.id) {
+      setInteractiveItems([]);
+      return;
+    }
+    api
+      .listInteractiveGuidebooks(project.id)
+      .then((res) => setInteractiveItems(res.items || []))
+      .catch(() => setInteractiveItems([]));
+  }, [project?.id]);
 
   useEffect(() => {
     loadProfiles();
@@ -286,13 +305,69 @@ export default function App() {
 
         {/* Right actions */}
         <div className="flex items-center gap-2 text-xs">
-          {project && (
+          {project && interactiveItems.length === 1 && (
             <button
-              onClick={() => setShowSimulator(true)}
-              className="flex items-center gap-1.5 rounded-md border border-purple-500/50 bg-purple-500/20 px-2.5 py-1 font-medium text-purple-200 hover:bg-purple-500/30"
+              onClick={() => {
+                setActiveSimItem(interactiveItems[0]);
+                setShowSimulator(true);
+              }}
+              className="flex items-center gap-1.5 rounded-md border border-purple-500/60 bg-purple-500/20 px-2.5 py-1 font-medium text-purple-200 hover:bg-purple-500/30"
+              title={`触发物品 ${interactiveItems[0].identifier} 打开游戏内画面`}
             >
-              <Gamepad2 className="h-3.5 w-3.5 text-purple-300" /> 游戏内交互模拟
+              {interactiveItems[0].icon_texture_id ? (
+                <img
+                  src={api.thumbImageUrl(project.id, interactiveItems[0].icon_texture_id)}
+                  alt=""
+                  className="pixelated h-4 w-4 object-contain"
+                />
+              ) : (
+                <Gamepad2 className="h-3.5 w-3.5 text-purple-300" />
+              )}
+              使用「{interactiveItems[0].display_name}」
             </button>
+          )}
+          {project && interactiveItems.length > 1 && (
+            <div className="relative">
+              <button
+                onClick={() => setShowSimMenu((v) => !v)}
+                className="flex items-center gap-1.5 rounded-md border border-purple-500/60 bg-purple-500/20 px-2.5 py-1 font-medium text-purple-200 hover:bg-purple-500/30"
+              >
+                <Gamepad2 className="h-3.5 w-3.5 text-purple-300" />
+                触发图鉴物品 ({interactiveItems.length}) ▾
+              </button>
+              {showSimMenu && (
+                <div
+                  onMouseLeave={() => setShowSimMenu(false)}
+                  className="absolute right-0 top-9 z-30 w-56 rounded-lg border border-purple-500/40 bg-[#171b26] p-1.5 shadow-xl"
+                >
+                  {interactiveItems.map((item) => (
+                    <button
+                      key={item.identifier}
+                      onClick={() => {
+                        setActiveSimItem(item);
+                        setShowSimMenu(false);
+                        setShowSimulator(true);
+                      }}
+                      className="flex w-full items-center gap-2 rounded px-2.5 py-2 text-left text-xs text-slate-200 hover:bg-purple-500/20"
+                    >
+                      {item.icon_texture_id ? (
+                        <img
+                          src={api.thumbImageUrl(project.id, item.icon_texture_id)}
+                          alt=""
+                          className="pixelated h-4 w-4 shrink-0 object-contain"
+                        />
+                      ) : (
+                        <Gamepad2 className="h-3.5 w-3.5 shrink-0 text-purple-300" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium text-slate-100">使用「{item.display_name}」</div>
+                        <div className="truncate font-mono text-[10px] text-slate-400">{item.identifier}</div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
           <button
             onClick={() => setShowFonts(true)}
@@ -443,6 +518,8 @@ export default function App() {
         <InteractiveSimulator
           open={showSimulator}
           projectId={project.id}
+          identifier={activeSimItem?.identifier}
+          displayName={activeSimItem?.display_name}
           onClose={() => setShowSimulator(false)}
           onJumpToTexture={(tid) => setSelectedTexId(tid)}
         />
