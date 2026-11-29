@@ -26,11 +26,12 @@ class UvSlice:
     h: int
     control_name: str = ""
     ui_file: str = ""
-    source: str = "ui_json"  # 'ui_json' | 'manual'
+    source: str = "ui_json"  # 'ui_json' | 'geo_json' | 'manual'
     nineslice_size: Any = None
+    scene: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "x": self.x,
             "y": self.y,
             "w": self.w,
@@ -40,6 +41,9 @@ class UvSlice:
             "source": self.source,
             "nineslice_size": self.nineslice_size,
         }
+        if self.scene is not None:
+            out["scene"] = self.scene
+        return out
 
 
 @dataclass

@@ -34,9 +34,9 @@ def _norm_tex(s: str) -> str:
 
 def _extract_geo_boxes(
     geo_data: dict[str, Any],
-) -> dict[str, tuple[int, int, list[tuple[float, float, float, float, str]]]]:
-    """Return geo_id -> (tex_w, tex_h, [(u, v, uw, vh, bone_name), ...])."""
-    out: dict[str, tuple[int, int, list[tuple[float, float, float, float, str]]]] = {}
+) -> dict[str, tuple[int, int, list[dict[str, Any]]]]:
+    """Return geo_id -> (tex_w, tex_h, [quad_dict, ...]) with both UV and 2D screen placement."""
+    out: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
     geos = geo_data.get("minecraft:geometry")
     if not isinstance(geos, list):
         return out
@@ -53,18 +53,30 @@ def _extract_geo_boxes(
         th = int(desc.get("texture_height") or 64)
         if tw <= 0 or th <= 0:
             continue
-        boxes: list[tuple[float, float, float, float, str]] = []
+        boxes: list[dict[str, Any]] = []
         for bone in g.get("bones") or []:
             if not isinstance(bone, dict):
                 continue
             bname = str(bone.get("name", ""))
+            b_rot = bone.get("rotation") if isinstance(bone.get("rotation"), list) else [0, 0, 0]
+            b_piv = bone.get("pivot") if isinstance(bone.get("pivot"), list) else [0, 0, 0]
             for cube in bone.get("cubes") or []:
                 if not isinstance(cube, dict):
                     continue
+                origin = cube.get("origin")
+                size = cube.get("size")
+                if not (isinstance(origin, list) and len(origin) == 3 and isinstance(size, list) and len(size) == 3):
+                    continue
+                c_rot = cube.get("rotation") if isinstance(cube.get("rotation"), list) else None
+                c_piv = cube.get("pivot") if isinstance(cube.get("pivot"), list) else None
+                rot_z = float((c_rot[2] if c_rot and len(c_rot) >= 3 else 0) + (b_rot[2] if len(b_rot) >= 3 else 0))
+                piv_x = float(c_piv[0] if c_piv and len(c_piv) >= 2 else b_piv[0])
+                piv_y = float(c_piv[1] if c_piv and len(c_piv) >= 2 else b_piv[1])
+
                 uv = cube.get("uv")
                 if isinstance(uv, dict):
-                    # Per-face UV (common in flat guidebook planes: north/south face)
-                    for face_name in ("north", "south", "up", "down", "east", "west"):
+                    # Prefer north/south front faces for 2D guidebook planes
+                    for face_name in ("north", "south"):
                         face = uv.get(face_name)
                         if not isinstance(face, dict):
                             continue
@@ -82,13 +94,34 @@ def _extract_geo_boxes(
                             except (TypeError, ValueError):
                                 continue
                             if abs(uw) > 0.01 and abs(vh) > 0.01:
-                                if uw < 0:
+                                flip_x = uw < 0
+                                flip_y = vh < 0
+                                if flip_x:
                                     u += uw
                                     uw = -uw
-                                if vh < 0:
+                                if flip_y:
                                     v += vh
                                     vh = -vh
-                                boxes.append((u, v, uw, vh, bname))
+                                boxes.append(
+                                    {
+                                        "u": u,
+                                        "v": v,
+                                        "uw": uw,
+                                        "vh": vh,
+                                        "bone": bname,
+                                        "ox": float(origin[0]),
+                                        "oy": float(origin[1]),
+                                        "oz": float(origin[2]),
+                                        "sx": float(size[0]),
+                                        "sy": float(size[1]),
+                                        "px": piv_x,
+                                        "py": piv_y,
+                                        "rz": rot_z,
+                                        "flip_x": flip_x,
+                                        "flip_y": flip_y,
+                                    }
+                                )
+                                break
         if boxes:
             out[gid] = (tw, th, boxes)
     return out
@@ -96,7 +129,7 @@ def _extract_geo_boxes(
 
 def resolve_geo_textures(
     root_dir: Path,
-) -> tuple[dict[str, GeoTextureInfo], dict[str, tuple[int, int, list[tuple[float, float, float, float, str]]]]]:
+) -> tuple[dict[str, GeoTextureInfo], dict[str, tuple[int, int, list[dict[str, Any]]]]]:
     """Scan attachables/*.json, render_controllers/*.json, and models/**/*.geo.json."""
     tex_infos: dict[str, GeoTextureInfo] = {}
     rc_links: dict[str, tuple[list[str], list[str]]] = {}  # rc_id -> (tex_keys, geo_keys)
@@ -208,11 +241,10 @@ def resolve_geo_textures(
         if info.is_attachable_guidebook:
             needed_gids.update(info.geo_ids)
 
-    geo_boxes: dict[str, tuple[int, int, list[tuple[float, float, float, float, str]]]] = {}
+    geo_boxes: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
     if needed_gids:
         for p in root_dir.rglob("*.geo.json"):
             txt = p.read_text(encoding="utf-8", errors="replace")
-            # Fast pre-check before full JSONC parse
             if not any(gid in txt for gid in needed_gids):
                 continue
             res = parse_jsonc(txt)
@@ -224,14 +256,14 @@ def resolve_geo_textures(
 
 def build_geo_uv_slices(
     geo_ids: set[str],
-    geo_boxes: dict[str, tuple[int, int, list[tuple[float, float, float, float, str]]]],
+    geo_boxes: dict[str, tuple[int, int, list[dict[str, Any]]]],
     img_w: int,
     img_h: int,
-    max_slices: int = 64,
+    max_slices: int = 80,
 ) -> list[UvSlice]:
-    """Scale normalized .geo.json UV boxes to concrete pixel rectangles on the target PNG."""
+    """Scale normalized .geo.json UV boxes to pixel rectangles + 2D in-game scene placement."""
     slices: list[UvSlice] = []
-    seen: set[tuple[int, int, int, int]] = set()
+    seen: set[tuple[str, int, int, int, int, float, float]] = set()
     for gid in sorted(geo_ids):
         entry = geo_boxes.get(gid)
         if not entry:
@@ -239,14 +271,14 @@ def build_geo_uv_slices(
         tw, th, boxes = entry
         sx = img_w / float(tw)
         sy = img_h / float(th)
-        for u, v, uw, vh, bname in boxes:
-            px = max(0, int(round(u * sx)))
-            py = max(0, int(round(v * sy)))
-            pw = min(img_w - px, max(1, int(round(uw * sx))))
-            ph = min(img_h - py, max(1, int(round(vh * sy))))
+        for box in boxes:
+            px = max(0, int(round(box["u"] * sx)))
+            py = max(0, int(round(box["v"] * sy)))
+            pw = min(img_w - px, max(1, int(round(box["uw"] * sx))))
+            ph = min(img_h - py, max(1, int(round(box["vh"] * sy))))
             if pw < 4 or ph < 4:
                 continue
-            sig = (px, py, pw, ph)
+            sig = (gid, px, py, pw, ph, round(box["ox"], 2), round(box["oy"], 2))
             if sig in seen:
                 continue
             seen.add(sig)
@@ -256,9 +288,21 @@ def build_geo_uv_slices(
                     y=py,
                     w=pw,
                     h=ph,
-                    control_name=bname or gid.split(".")[-1],
+                    control_name=box["bone"] or gid.split(".")[-1],
                     ui_file=gid,
                     source="geo_json",
+                    scene={
+                        "ox": box["ox"],
+                        "oy": box["oy"],
+                        "oz": box["oz"],
+                        "sx": box["sx"],
+                        "sy": box["sy"],
+                        "px": box["px"],
+                        "py": box["py"],
+                        "rz": box["rz"],
+                        "flip_x": box["flip_x"],
+                        "flip_y": box["flip_y"],
+                    },
                 )
             )
             if len(slices) >= max_slices:

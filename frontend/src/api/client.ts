@@ -35,6 +35,19 @@ export interface FontsResponse {
   installed: { filename: string; size_bytes: number; is_custom: boolean }[];
 }
 
+export interface UvSliceScene {
+  ox: number;
+  oy: number;
+  oz: number;
+  sx: number;
+  sy: number;
+  px: number;
+  py: number;
+  rz: number;
+  flip_x?: boolean;
+  flip_y?: boolean;
+}
+
 export interface UvSlice {
   x: number;
   y: number;
@@ -43,6 +56,7 @@ export interface UvSlice {
   control_name?: string;
   ui_file?: string;
   source?: string;
+  scene?: UvSliceScene;
 }
 
 export interface LangEntry {

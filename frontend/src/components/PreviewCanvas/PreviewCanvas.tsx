@@ -9,6 +9,7 @@ import {
   Layers,
   Layers2,
   Loader2,
+  Monitor,
   Paintbrush,
   Pipette,
   Redo2,
@@ -65,6 +66,184 @@ function rgbaToHex(r: number, g: number, b: number): string {
   );
 }
 
+/**
+ * Renders a true 16:9 in-game composite preview from Bedrock `.geo.json` 2D plane coordinates,
+ * layering `background.geo.json` frames underneath the current texture's quads.
+ */
+function InGameGeoStage({
+  origImg,
+  locImg,
+  backdropImg,
+  backdropSlices,
+  slices,
+}: {
+  origImg: HTMLImageElement | null;
+  locImg: HTMLImageElement | null;
+  backdropImg: HTMLImageElement | null;
+  backdropSlices: UvSlice[];
+  slices: UvSlice[];
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [showLocalized, setShowLocalized] = useState(true);
+  const [showBackdropFrames, setShowBackdropFrames] = useState(true);
+
+  // Group slices by ui_file (geometry identifier) so user can switch layouts if shared
+  const geoGroups = useMemo(() => {
+    const map = new Map<string, UvSlice[]>();
+    for (const s of slices) {
+      if (!s.scene) continue;
+      const key = s.ui_file || 'default';
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push(s);
+    }
+    return Array.from(map.entries());
+  }, [slices]);
+
+  const [selectedGeoIdx, setSelectedGeoIdx] = useState(0);
+  useEffect(() => {
+    setSelectedGeoIdx(0);
+  }, [slices]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const W = 960;
+    const H = 540;
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.imageSmoothingEnabled = false;
+
+    // 1. In-game purple guidebook backdrop
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, '#3a1650');
+    grad.addColorStop(1, '#29103b');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Bedrock guidebook XY coordinates span roughly x in [-30, +30], y in [-16, +16]
+    const scale = 16;
+    const cx = W / 2;
+    const cy = H / 2;
+
+    const drawQuad = (img: HTMLImageElement, s: UvSlice) => {
+      if (!s.scene) return;
+      const { ox, oy, sx, sy, px, py, rz, flip_x, flip_y } = s.scene;
+      // Skip fullscreen far-plane tiny 1x1 markers that would clutter the center
+      if (s.control_name === 'background_far' || s.control_name === 'single_page') return;
+
+      const x = cx + ox * scale;
+      const y = cy - (oy + sy) * scale;
+      const w = sx * scale;
+      const h = sy * scale;
+
+      ctx.save();
+      if (Math.abs(rz) > 0.01) {
+        const pivotX = cx + px * scale;
+        const pivotY = cy - py * scale;
+        ctx.translate(pivotX, pivotY);
+        ctx.rotate((-rz * Math.PI) / 180);
+        ctx.translate(-pivotX, -pivotY);
+      }
+
+      if (flip_x || flip_y) {
+        ctx.translate(flip_x ? x + w : x, flip_y ? y + h : y);
+        ctx.scale(flip_x ? -1 : 1, flip_y ? -1 : 1);
+        ctx.drawImage(img, s.x, s.y, s.w, s.h, 0, 0, w, h);
+      } else {
+        ctx.drawImage(img, s.x, s.y, s.w, s.h, x, y, w, h);
+      }
+      ctx.restore();
+    };
+
+    // 2. Collect all quads and sort by z descending (furthest first, closest on top)
+    type DrawItem = { img: HTMLImageElement; slice: UvSlice; z: number; layer: number };
+    const items: DrawItem[] = [];
+
+    if (showBackdropFrames && backdropImg) {
+      for (const bs of backdropSlices) {
+        if (bs.scene) {
+          items.push({ img: backdropImg, slice: bs, z: bs.scene.oz, layer: 0 });
+        }
+      }
+    }
+
+    const activeImg = showLocalized && locImg ? locImg : origImg;
+    const activeGroup = geoGroups[selectedGeoIdx]?.[1] || [];
+    if (activeImg) {
+      for (const s of activeGroup) {
+        if (s.scene) {
+          items.push({ img: activeImg, slice: s, z: s.scene.oz, layer: 1 });
+        }
+      }
+    }
+
+    items.sort((a, b) => a.layer - b.layer || b.z - a.z);
+    for (const item of items) {
+      drawQuad(item.img, item.slice);
+    }
+  }, [origImg, locImg, backdropImg, backdropSlices, geoGroups, selectedGeoIdx, showLocalized, showBackdropFrames]);
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#151822] px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-medium text-amber-300">游戏内 16:9 真实布局合成</span>
+          {geoGroups.length > 1 && (
+            <select
+              value={selectedGeoIdx}
+              onChange={(e) => setSelectedGeoIdx(parseInt(e.target.value, 10) || 0)}
+              className="rounded border border-slate-700 bg-[#0d1017] px-2 py-0.5 text-[11px] text-slate-200 outline-none"
+            >
+              {geoGroups.map(([gid], idx) => (
+                <option key={gid} value={idx}>
+                  布局: {gid.split('.').slice(-2).join('.')}
+                </option>
+              ))}
+            </select>
+          )}
+          <label className="flex items-center gap-1 text-[11px] text-slate-300">
+            <input
+              type="checkbox"
+              checked={showBackdropFrames}
+              onChange={(e) => setShowBackdropFrames(e.target.checked)}
+              className="accent-amber-500"
+            />
+            叠加底图框架 (background.geo.json)
+          </label>
+        </div>
+
+        <div className="flex items-center gap-1 rounded bg-[#0d1017] p-0.5 text-[11px]">
+          <button
+            onClick={() => setShowLocalized(false)}
+            className={`rounded px-2.5 py-0.5 ${!showLocalized ? 'bg-slate-700 font-medium text-white' : 'text-slate-400'}`}
+          >
+            原图效果
+          </button>
+          <button
+            onClick={() => setShowLocalized(true)}
+            disabled={!locImg}
+            className={`rounded px-2.5 py-0.5 ${
+              showLocalized && locImg ? 'bg-emerald-500 font-semibold text-slate-950' : 'text-slate-400 disabled:opacity-40'
+            }`}
+          >
+            汉化效果
+          </button>
+        </div>
+      </div>
+
+      <div className="flex justify-center overflow-auto rounded-xl border border-slate-800 bg-[#0b0d13] p-3">
+        <canvas
+          ref={canvasRef}
+          className="pixelated max-w-full rounded-lg border border-purple-900/60 shadow-2xl"
+          style={{ width: 960, height: 'auto' }}
+        />
+      </div>
+    </div>
+  );
+}
+
 function UvSliceCard({
   origImg,
   locImg,
@@ -93,12 +272,12 @@ function UvSliceCard({
       ctx.imageSmoothingEnabled = false;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-      // Draw optional backdrop under transparent text slice (matches in-game layered guidebook)
       if (backdropColor) {
         ctx.fillStyle = backdropColor;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
       } else if (backdropImg) {
-        ctx.drawImage(backdropImg, 0, 0, backdropImg.width, backdropImg.height, 0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#331546';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
       }
       ctx.drawImage(img, slice.x, slice.y, slice.w, slice.h, 0, 0, slice.w, slice.h);
     };
@@ -149,11 +328,13 @@ export function PreviewCanvas({
   onSavePixelEdit,
 }: Props) {
   const [viewMode, setViewMode] = useState<ViewMode>('side_by_side');
+  const [uvSubMode, setUvSubMode] = useState<'ingame' | 'cards'>('ingame');
   const [tool, setTool] = useState<CanvasTool>('pan');
 
-  // Pan & Zoom state
+  // Cursor-centered Pan & Zoom state
+  const viewportRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(2);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [pan, setPan] = useState({ x: 24, y: 24 });
   const [isPanning, setIsPanning] = useState(false);
   const panStartRef = useRef<{ mx: number; my: number; px: number; py: number } | null>(null);
   const spaceDownRef = useRef(false);
@@ -179,6 +360,8 @@ export function PreviewCanvas({
   const [brushTool, setBrushTool] = useState<BrushSubTool>('pencil');
   const [brushColor, setBrushColor] = useState('#FFEB9F');
   const [brushSize, setBrushSize] = useState(1);
+  const [brushSoloCanvas, setBrushSoloCanvas] = useState(false);
+  const [brushHint, setBrushHint] = useState('');
   const [brushDirty, setBrushDirty] = useState(false);
   const [savingBrush, setSavingBrush] = useState(false);
   const editCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -203,7 +386,6 @@ export function PreviewCanvas({
       ? `${api.versionDiffUrl(projectId, texture.id, activeVersion.id)}?t=${activeVersion.created_at}`
       : '';
 
-  // Candidate backdrop textures (background / bg / frame / panel textures first)
   const backdropCandidates = useMemo(() => {
     const bgLike = allTextures.filter((t) =>
       /(background|backdrop|bg|book|page|frame|panel)/i.test(t.pack_rel_path)
@@ -213,7 +395,7 @@ export function PreviewCanvas({
 
   const resolvedBackdrop = useMemo(() => {
     if (backdropChoice === 'none') return { texId: null as string | null, color: null as string | null };
-    if (backdropChoice === 'color_dark') return { texId: null, color: '#2b1d17' };
+    if (backdropChoice === 'color_dark') return { texId: null, color: '#331546' };
     if (backdropChoice === 'color_parchment') return { texId: null, color: '#e3cfa7' };
     if (backdropChoice === 'auto') {
       return { texId: texture?.backdrop_texture_id || null, color: null };
@@ -221,10 +403,16 @@ export function PreviewCanvas({
     return { texId: backdropChoice, color: null };
   }, [backdropChoice, texture?.backdrop_texture_id]);
 
+  const backdropTexObj = useMemo(
+    () => (resolvedBackdrop.texId ? allTextures.find((t) => t.id === resolvedBackdrop.texId) || null : null),
+    [allTextures, resolvedBackdrop.texId]
+  );
+
   // Reset pan/brush when switching texture
   useEffect(() => {
-    setPan({ x: 0, y: 0 });
+    setPan({ x: 24, y: 24 });
     setBrushDirty(false);
+    setBrushHint('');
     setOverlapAlign(false);
     setBackdropChoice('auto');
     undoStackRef.current = [];
@@ -232,16 +420,23 @@ export function PreviewCanvas({
     setHistoryMeta({ undo: 0, redo: 0 });
   }, [texture?.id]);
 
-  // Load orig, loc, and backdrop images
+  // Load orig, loc, and backdrop images (handles cached images cleanly)
   useEffect(() => {
     if (!origUrl) {
       setOrigImgEl(null);
       return;
     }
+    let cancelled = false;
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.onload = () => setOrigImgEl(img);
+    img.onload = () => {
+      if (!cancelled) setOrigImgEl(img);
+    };
     img.src = origUrl;
+    if (img.complete && img.naturalWidth > 0) setOrigImgEl(img);
+    return () => {
+      cancelled = true;
+    };
   }, [origUrl]);
 
   useEffect(() => {
@@ -249,10 +444,17 @@ export function PreviewCanvas({
       setLocImgEl(null);
       return;
     }
+    let cancelled = false;
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.onload = () => setLocImgEl(img);
+    img.onload = () => {
+      if (!cancelled) setLocImgEl(img);
+    };
     img.src = locUrl;
+    if (img.complete && img.naturalWidth > 0) setLocImgEl(img);
+    return () => {
+      cancelled = true;
+    };
   }, [locUrl]);
 
   useEffect(() => {
@@ -260,13 +462,20 @@ export function PreviewCanvas({
       setBackdropImgEl(null);
       return;
     }
+    let cancelled = false;
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.onload = () => setBackdropImgEl(img);
+    img.onload = () => {
+      if (!cancelled) setBackdropImgEl(img);
+    };
     img.src = api.originalImageUrl(projectId, resolvedBackdrop.texId);
+    if (img.complete && img.naturalWidth > 0) setBackdropImgEl(img);
+    return () => {
+      cancelled = true;
+    };
   }, [projectId, resolvedBackdrop.texId]);
 
-  // Initialize pixel brush canvas when entering brush mode or when source image updates
+  // Initialize pixel brush canvas whenever entering brush mode or switching source image
   useEffect(() => {
     if (tool !== 'brush' || !texture) return;
     const canvas = editCanvasRef.current;
@@ -283,7 +492,7 @@ export function PreviewCanvas({
     redoStackRef.current = [];
     setHistoryMeta({ undo: 0, redo: 0 });
     setBrushDirty(false);
-  }, [tool, texture?.id, locImgEl, origImgEl]);
+  }, [tool, texture?.id, locImgEl, origImgEl, brushSoloCanvas]);
 
   const handleUndo = useCallback(() => {
     const canvas = editCanvasRef.current;
@@ -307,13 +516,11 @@ export function PreviewCanvas({
     setBrushDirty(true);
   }, []);
 
-  // Keyboard shortcuts: Space for pan, Ctrl+Z / Ctrl+Y for pixel brush undo/redo
+  // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (e.code === 'Space') {
-        spaceDownRef.current = true;
-      }
+      if (e.code === 'Space') spaceDownRef.current = true;
       if (tool === 'brush' && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
@@ -344,15 +551,15 @@ export function PreviewCanvas({
   }
 
   const effectiveSlices = texture.manual_uv.length > 0 ? texture.manual_uv : texture.uv_slices;
+  const hasGeoScene = effectiveSlices.some((s) => Boolean(s.scene));
 
-  const getPixelCoords = (e: React.MouseEvent<HTMLElement>) => {
+  const getPixelCoords = (e: { clientX: number; clientY: number; currentTarget: HTMLElement }) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const x = Math.max(0, Math.min(texture.width - 1, Math.floor((e.clientX - rect.left) / zoom)));
-    const y = Math.max(0, Math.min(texture.height - 1, Math.floor((e.clientY - rect.top) / zoom)));
+    const x = Math.max(0, Math.min(texture.width - 1, Math.floor(((e.clientX - rect.left) / rect.width) * texture.width)));
+    const y = Math.max(0, Math.min(texture.height - 1, Math.floor(((e.clientY - rect.top) / rect.height) * texture.height)));
     return { x, y };
   };
 
-  // Sample pixel color from either Original image or active Edit canvas
   const samplePixelColor = (source: 'orig' | 'edit', x: number, y: number) => {
     if (source === 'edit' && editCanvasRef.current) {
       const ctx = editCanvasRef.current.getContext('2d', { willReadFrequently: true });
@@ -361,6 +568,7 @@ export function PreviewCanvas({
         if (px[3] > 0) {
           setBrushColor(rgbaToHex(px[0], px[1], px[2]));
           setBrushTool('pencil');
+          setBrushHint(`已吸取颜色 ${rgbaToHex(px[0], px[1], px[2])}`);
         }
       }
       return;
@@ -376,6 +584,7 @@ export function PreviewCanvas({
         if (px[3] > 0) {
           setBrushColor(rgbaToHex(px[0], px[1], px[2]));
           setBrushTool('pencil');
+          setBrushHint(`已从原图吸取颜色 ${rgbaToHex(px[0], px[1], px[2])}`);
         }
       }
     }
@@ -397,7 +606,6 @@ export function PreviewCanvas({
     }
   };
 
-  // Bresenham line interpolation so fast mouse drags never skip pixels
   const paintLine = (x0: number, y0: number, x1: number, y1: number) => {
     let cx = x0;
     let cy = y0;
@@ -421,14 +629,21 @@ export function PreviewCanvas({
     }
   };
 
-  const handleBrushMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (e.button === 1 || spaceDownRef.current) return; // let viewport pan handle middle/Space
+  // Pointer Events on editable canvas for reliable cross-browser drawing
+  const handleBrushPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button === 1 || spaceDownRef.current) return;
+    if (e.button !== 0) return;
     e.stopPropagation();
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setBrushHint('');
+
     const pt = getPixelCoords(e);
     if (brushTool === 'eyedropper') {
       samplePixelColor('edit', pt.x, pt.y);
       return;
     }
+
     const canvas = editCanvasRef.current;
     const ctx = canvas?.getContext('2d', { willReadFrequently: true });
     if (canvas && ctx) {
@@ -443,15 +658,19 @@ export function PreviewCanvas({
     setBrushDirty(true);
   };
 
-  const handleBrushMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handleBrushPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const pt = getPixelCoords(e);
     setCursorPx(pt);
     if (!isDrawingRef.current || !lastDrawPtRef.current) return;
+    e.stopPropagation();
     paintLine(lastDrawPtRef.current.x, lastDrawPtRef.current.y, pt.x, pt.y);
     lastDrawPtRef.current = pt;
   };
 
-  const handleBrushMouseUp = () => {
+  const handleBrushPointerUp = (e?: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e && e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
     isDrawingRef.current = false;
     lastDrawPtRef.current = null;
   };
@@ -471,12 +690,30 @@ export function PreviewCanvas({
     }
   };
 
-  // Viewport wheel zoom & drag-pan handlers
+  // Cursor-centered zoom! Keeps the exact pixel under the mouse locked in place.
+  const zoomAroundPoint = (newZoomRaw: number, clientX?: number, clientY?: number) => {
+    const clamped = Math.max(0.25, Math.min(12, Number(newZoomRaw.toFixed(3))));
+    const vp = viewportRef.current;
+    if (!vp) {
+      setZoom(clamped);
+      return;
+    }
+    const rect = vp.getBoundingClientRect();
+    const mx = clientX !== undefined ? clientX - rect.left : rect.width / 2;
+    const my = clientY !== undefined ? clientY - rect.top : rect.height / 2;
+    const ratio = clamped / zoom;
+    setPan((p) => ({
+      x: mx - (mx - p.x) * ratio,
+      y: my - (my - p.y) * ratio,
+    }));
+    setZoom(clamped);
+  };
+
   const handleViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (viewMode === 'uv_cards') return;
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-    setZoom((z) => Math.max(0.25, Math.min(12, Number((z * factor).toFixed(2)))));
+    zoomAroundPoint(zoom * factor, e.clientX, e.clientY);
   };
 
   const handleViewportMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -499,16 +736,19 @@ export function PreviewCanvas({
   const handleViewportMouseUp = () => {
     setIsPanning(false);
     panStartRef.current = null;
-    handleBrushMouseUp();
   };
 
-  // Annotation surface handlers
+  // Annotation / read-only surface handlers
   const handleSurfaceMouseDown = (e: React.MouseEvent<HTMLDivElement>, surfaceKind: 'orig' | 'loc') => {
     if (e.button === 1 || spaceDownRef.current) return;
-    if (tool === 'brush' && brushTool === 'eyedropper' && surfaceKind === 'orig') {
+    if (tool === 'brush' && surfaceKind === 'orig') {
       e.stopPropagation();
-      const pt = getPixelCoords(e);
-      samplePixelColor('orig', pt.x, pt.y);
+      if (brushTool === 'eyedropper') {
+        const pt = getPixelCoords(e);
+        samplePixelColor('orig', pt.x, pt.y);
+      } else {
+        setBrushHint('左侧为只读原图，请在右侧绿色边框的「可绘制画布」上画画（或点击上方「仅看画布」）');
+      }
       return;
     }
     if (tool !== 'annotate') return;
@@ -556,12 +796,9 @@ export function PreviewCanvas({
   const renderBackdropLayer = (w: number, h: number) => {
     if (!resolvedBackdrop.texId) return null;
     return (
-      <img
-        src={api.originalImageUrl(projectId, resolvedBackdrop.texId)}
-        alt="backdrop"
-        draggable={false}
-        style={{ width: w, height: h }}
-        className="pixelated pointer-events-none absolute inset-0 object-fill opacity-90"
+      <div
+        style={{ width: w, height: h, backgroundColor: '#331546' }}
+        className="pointer-events-none absolute inset-0"
       />
     );
   };
@@ -579,7 +816,9 @@ export function PreviewCanvas({
         : tool === 'brush'
           ? brushTool === 'eyedropper'
             ? 'cursor-copy'
-            : 'cursor-crosshair'
+            : options?.isEditableCanvas
+              ? 'cursor-crosshair'
+              : 'cursor-not-allowed'
           : isPanning
             ? 'cursor-grabbing'
             : 'cursor-grab';
@@ -591,17 +830,22 @@ export function PreviewCanvas({
         onMouseUp={handleSurfaceMouseUp}
         onMouseLeave={() => setCursorPx(null)}
         style={{ width: scaledW, height: scaledH, ...backdropStyle }}
-        className={`checker-bg relative shrink-0 select-none overflow-hidden rounded border border-slate-700 ${cursorClass}`}
+        className={`checker-bg relative shrink-0 select-none overflow-hidden rounded border-2 ${
+          options?.isEditableCanvas
+            ? 'border-emerald-400 shadow-[0_0_20px_rgba(16,185,129,0.2)]'
+            : 'border-slate-700'
+        } ${cursorClass}`}
       >
         {renderBackdropLayer(scaledW, scaledH)}
 
         {options?.isEditableCanvas ? (
           <canvas
             ref={editCanvasRef}
-            onMouseDown={handleBrushMouseDown}
-            onMouseMove={handleBrushMouseMove}
-            onMouseUp={handleBrushMouseUp}
-            style={{ width: scaledW, height: scaledH }}
+            onPointerDown={handleBrushPointerDown}
+            onPointerMove={handleBrushPointerMove}
+            onPointerUp={handleBrushPointerUp}
+            onPointerCancel={handleBrushPointerUp}
+            style={{ width: scaledW, height: scaledH, touchAction: 'none' }}
             className="pixelated relative z-10 block"
           />
         ) : (
@@ -614,7 +858,6 @@ export function PreviewCanvas({
           />
         )}
 
-        {/* Temporary overlap alignment top layer */}
         {options?.overlapTopSrc && (
           <img
             src={options.overlapTopSrc}
@@ -635,7 +878,6 @@ export function PreviewCanvas({
           />
         )}
 
-        {/* Active annotations */}
         {annotations.map((ann, idx) => (
           <div
             key={ann.id}
@@ -662,7 +904,6 @@ export function PreviewCanvas({
           </div>
         ))}
 
-        {/* Dragging preview box */}
         {dragStart && dragCurr && (
           <div
             style={{
@@ -683,7 +924,6 @@ export function PreviewCanvas({
       {/* Top View & Tool Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#141722] px-3 py-2 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
-          {/* View mode switcher */}
           <div className="flex items-center gap-0.5 rounded-lg bg-[#0d1017] p-0.5">
             <button
               onClick={() => setViewMode('side_by_side')}
@@ -707,11 +947,10 @@ export function PreviewCanvas({
                 viewMode === 'uv_cards' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-400 hover:text-white'
               }`}
             >
-              <Grid2x2 className="h-3.5 w-3.5" /> UV 切片 ({effectiveSlices.length})
+              <Monitor className="h-3.5 w-3.5" /> 游戏内 / UV ({effectiveSlices.length})
             </button>
           </div>
 
-          {/* Temporary Overlap Alignment button (Side-by-Side mode) */}
           {viewMode === 'side_by_side' && locUrl && (
             <button
               onClick={() => setOverlapAlign((v) => !v)}
@@ -727,23 +966,22 @@ export function PreviewCanvas({
             </button>
           )}
 
-          {/* Backdrop selector (for transparent guidebook/UI text sheets) */}
           <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0d1017] px-2 py-1 text-[11px] text-slate-400">
             <ImageIcon className="h-3.5 w-3.5 text-amber-400" />
-            <span>底图:</span>
+            <span>底色/底图:</span>
             <select
               value={backdropChoice}
               onChange={(e) => setBackdropChoice(e.target.value)}
               className="max-w-[140px] bg-transparent text-slate-200 outline-none"
             >
               <option value="auto" className="bg-[#141722]">
-                {texture.backdrop_texture_id ? '自动关联底图' : '无（透明棋盘）'}
+                {texture.backdrop_texture_id ? '自动关联底图' : '透明棋盘格'}
               </option>
               <option value="none" className="bg-[#141722]">
-                无（透明棋盘）
+                透明棋盘格
               </option>
               <option value="color_dark" className="bg-[#141722]">
-                深色书页底 (#2B1D17)
+                深紫图鉴底 (#331546)
               </option>
               <option value="color_parchment" className="bg-[#141722]">
                 羊皮纸底 (#E3CFA7)
@@ -757,7 +995,7 @@ export function PreviewCanvas({
           </div>
         </div>
 
-        {/* Right tools: Pan / Annotate / Brush + Zoom */}
+        {/* Right tools */}
         <div className="flex flex-wrap items-center gap-1.5">
           {viewMode === 'side_by_side' && overlapAlign && (
             <label className="flex items-center gap-1 text-[11px] text-cyan-300">
@@ -794,7 +1032,7 @@ export function PreviewCanvas({
               <div className="flex items-center gap-0.5 rounded-md bg-[#0d1017] p-0.5">
                 <button
                   onClick={() => setTool('pan')}
-                  title="拖动平移画布（滚轮可缩放）"
+                  title="拖动平移画布（滚轮以鼠标为中心缩放）"
                   className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
                     tool === 'pan' ? 'bg-slate-700 font-medium text-white' : 'text-slate-400 hover:text-white'
                   }`}
@@ -827,7 +1065,7 @@ export function PreviewCanvas({
 
               <div className="flex items-center gap-0.5 rounded-md bg-[#0d1017] px-1 py-0.5">
                 <button
-                  onClick={() => setZoom((z) => Math.max(0.25, Number((z / 1.25).toFixed(2))))}
+                  onClick={() => zoomAroundPoint(zoom / 1.25)}
                   className="p-1 text-slate-400 hover:text-white"
                   title="缩小"
                 >
@@ -837,7 +1075,7 @@ export function PreviewCanvas({
                   {Math.round(zoom * 100)}%
                 </span>
                 <button
-                  onClick={() => setZoom((z) => Math.min(12, Number((z * 1.25).toFixed(2))))}
+                  onClick={() => zoomAroundPoint(zoom * 1.25)}
                   className="p-1 text-slate-400 hover:text-white"
                   title="放大"
                 >
@@ -846,7 +1084,7 @@ export function PreviewCanvas({
                 <button
                   onClick={() => {
                     setZoom(2);
-                    setPan({ x: 0, y: 0 });
+                    setPan({ x: 24, y: 24 });
                   }}
                   className="p-1 text-slate-400 hover:text-amber-300"
                   title="重置缩放与位置"
@@ -882,7 +1120,7 @@ export function PreviewCanvas({
               </button>
               <button
                 onClick={() => setBrushTool('eyedropper')}
-                title="点击原图或汉化图任意像素吸取颜色"
+                title="点击原图或画布任意像素吸取颜色"
                 className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
                   brushTool === 'eyedropper' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
                 }`}
@@ -891,7 +1129,6 @@ export function PreviewCanvas({
               </button>
             </div>
 
-            {/* Color picker & MCBE swatches */}
             <div className="flex items-center gap-1.5">
               <input
                 type="color"
@@ -921,7 +1158,6 @@ export function PreviewCanvas({
               </div>
             </div>
 
-            {/* Brush pixel size */}
             <div className="flex items-center gap-1 text-[11px] text-slate-400">
               <span>粗细:</span>
               {[1, 2, 3, 4].map((sz) => (
@@ -936,9 +1172,17 @@ export function PreviewCanvas({
                 </button>
               ))}
             </div>
+
+            <button
+              onClick={() => setBrushSoloCanvas((v) => !v)}
+              className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-700"
+            >
+              {brushSoloCanvas ? '显示左侧原图参照' : '仅看画布'}
+            </button>
           </div>
 
           <div className="flex items-center gap-1.5">
+            {brushHint && <span className="text-[11px] text-amber-300">{brushHint}</span>}
             <button
               onClick={handleUndo}
               disabled={historyMeta.undo === 0}
@@ -1000,38 +1244,76 @@ export function PreviewCanvas({
         </div>
       )}
 
-      {/* Main viewport (supports Pan & Zoom for side_by_side & diff_overlay) */}
+      {/* Main viewport */}
       {viewMode === 'uv_cards' ? (
-        <div className="flex-1 overflow-auto p-5">
+        <div className="flex-1 space-y-4 overflow-auto p-5">
           {effectiveSlices.length === 0 ? (
             <div className="rounded-lg border border-dashed border-slate-700 p-8 text-center text-xs text-slate-400">
               未从 <code className="text-amber-300">ui/*.json</code> 或 <code className="text-amber-300">models/**/*.geo.json</code> 解析到该贴图的 UV 切片。
               请在左侧「UV 切片」标签页中配置手动网格参数（例如 64px 切片高度、双栏宽度）。
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-              {effectiveSlices.map((s, idx) => (
-                <UvSliceCard
-                  key={idx}
+            <>
+              {hasGeoScene && (
+                <div className="flex items-center gap-1 text-xs">
+                  <button
+                    onClick={() => setUvSubMode('ingame')}
+                    className={`flex items-center gap-1 rounded-md px-3 py-1.5 font-medium ${
+                      uvSubMode === 'ingame'
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    <Monitor className="h-3.5 w-3.5" /> 游戏内真实布局合成
+                  </button>
+                  <button
+                    onClick={() => setUvSubMode('cards')}
+                    className={`flex items-center gap-1 rounded-md px-3 py-1.5 font-medium ${
+                      uvSubMode === 'cards'
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    <Grid2x2 className="h-3.5 w-3.5" /> 单条 UV 切片卡片 ({effectiveSlices.length})
+                  </button>
+                </div>
+              )}
+
+              {hasGeoScene && uvSubMode === 'ingame' ? (
+                <InGameGeoStage
                   origImg={origImgEl}
                   locImg={locImgEl}
                   backdropImg={backdropImgEl}
-                  backdropColor={resolvedBackdrop.color}
-                  slice={s}
-                  index={idx}
+                  backdropSlices={backdropTexObj?.uv_slices || []}
+                  slices={effectiveSlices}
                 />
-              ))}
-            </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                  {effectiveSlices.map((s, idx) => (
+                    <UvSliceCard
+                      key={idx}
+                      origImg={origImgEl}
+                      locImg={locImgEl}
+                      backdropImg={backdropImgEl}
+                      backdropColor={resolvedBackdrop.color}
+                      slice={s}
+                      index={idx}
+                    />
+                  ))}
+                </div>
+              )}
+            </>
           )}
         </div>
       ) : (
         <div
+          ref={viewportRef}
           onWheel={handleViewportWheel}
           onMouseDown={handleViewportMouseDown}
           onMouseMove={handleViewportMouseMove}
           onMouseUp={handleViewportMouseUp}
           onMouseLeave={handleViewportMouseUp}
-          className={`relative flex-1 overflow-hidden p-5 ${
+          className={`relative flex-1 overflow-hidden ${
             isPanning ? 'cursor-grabbing' : tool === 'pan' ? 'cursor-grab' : ''
           }`}
         >
@@ -1051,16 +1333,19 @@ export function PreviewCanvas({
               </div>
             ) : viewMode === 'side_by_side' ? (
               <div className="flex items-start gap-6">
-                <div>
-                  <div className="mb-1.5 text-xs font-medium text-slate-400">
-                    原图 ({texture.width}×{texture.height}){tool === 'brush' && brushTool === 'eyedropper' ? ' · 点击可吸色' : ''}
+                {!(tool === 'brush' && brushSoloCanvas) && (
+                  <div>
+                    <div className="mb-1.5 text-xs font-medium text-slate-400">
+                      原图 ({texture.width}×{texture.height})
+                      {tool === 'brush' ? (brushTool === 'eyedropper' ? ' · 点击吸取颜色' : ' · 只读参照') : ''}
+                    </div>
+                    {renderInteractiveSurface(origUrl, 'orig')}
                   </div>
-                  {renderInteractiveSurface(origUrl, 'orig')}
-                </div>
+                )}
                 <div>
                   <div className="mb-1.5 text-xs font-medium text-emerald-400">
                     {tool === 'brush'
-                      ? `像素画笔编辑中 ${brushDirty ? '（有未保存修改）' : ''}`
+                      ? `可绘制画布（直接左键涂画）${brushDirty ? ' · 有未保存修改' : ''}`
                       : `汉化结果 ${activeVersion ? `(v${activeVersion.version_num})` : '（尚未生成）'}`}
                   </div>
                   {tool === 'brush' ? (
@@ -1093,7 +1378,7 @@ export function PreviewCanvas({
       <div className="flex items-center justify-between border-t border-slate-800 bg-[#12151f] px-4 py-1.5 font-mono text-[11px] text-slate-400">
         <span className="truncate">{texture.pack_rel_path}</span>
         <div className="flex items-center gap-4">
-          <span className="hidden text-slate-500 sm:inline">滚轮缩放 · 空格/中键拖动</span>
+          <span className="hidden text-slate-500 sm:inline">滚轮以鼠标为中心缩放 · 空格/中键拖动</span>
           <span>尺寸: {texture.width}×{texture.height}</span>
           <span>坐标: {cursorPx ? `(${cursorPx.x}, ${cursorPx.y})` : '—'}</span>
         </div>
