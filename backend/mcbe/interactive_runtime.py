@@ -1232,6 +1232,60 @@ def _extract_hotspot_panel_bundle(
     }
 
 
+def _find_script_book_pages_table(root_dir: Path) -> list[dict[str, Any]] | None:
+    """Detect script-embedded interactive book page tables (`[{id:"home",b:[...],i:[...]}, ...]`, e.g. Build Your Vehicle)."""
+    for p in root_dir.rglob("*.js"):
+        rel = p.relative_to(root_dir).as_posix().lower()
+        if "/scripts/" not in f"/{rel}" and not rel.startswith("scripts/"):
+            continue
+        try:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        m = re.search(r'=\s*\[\{id:"home",', txt)
+        if not m:
+            continue
+        start = txt.find("[", m.start())
+        depth = 0
+        in_str: str | None = None
+        esc = False
+        end = start
+        for idx in range(start, len(txt)):
+            ch = txt[idx]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == in_str:
+                    in_str = None
+            else:
+                if ch in ('"', "'"):
+                    in_str = ch
+                elif ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        end = idx + 1
+                        break
+        if end <= start:
+            continue
+        raw = txt[start:end]
+        raw = re.sub(r'(?<=[{,])([a-zA-Z_]\w*):', r'"\1":', raw)
+        raw = re.sub(r'(?<=[:,\[])\.(\d+)', r'0.\1', raw)
+        raw = re.sub(r'(?<=[:,\[])-\.(\d+)', r'-0.\1', raw)
+        while ",," in raw:
+            raw = raw.replace(",,", ",null,")
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(data, list) and len(data) >= 2 and isinstance(data[0], dict) and "b" in data[0]:
+            return data
+    return None
+
+
 def _extract_generic_rp_panel_bundle(
     root_dir: Path,
     desc: dict[str, Any],
@@ -1461,47 +1515,171 @@ def _extract_generic_rp_panel_bundle(
     if not bg_pages:
         return None
 
-    # Use actual page image dimensions if available (e.g. 384x256 for rc_bv:guidebook instead of cover 396x272)
+    # Use actual page image dimensions if available (e.g. 384x256 for rc_bv:guidebook)
     first_page_w = int(bg_pages[0].get("width") or width)
     first_page_h = int(bg_pages[0].get("height") or height)
+
+    # Check if there is also a static hardcover frame (e.g. cover.png 396x272 around paper.png 384x256)
+    cover_underlay: dict[str, Any] | None = None
+    for item in rc_entries_resolved:
+        if item is primary_rc:
+            continue
+        if len(item["texs"]) == 1 and "cover" in item["id"].lower():
+            cw = int(item["texs"][0].get("width") or 0)
+            ch = int(item["texs"][0].get("height") or 0)
+            if cw >= first_page_w and ch >= first_page_h:
+                cover_underlay = item["texs"][0]
+                break
+
+    ox = 0.0
+    oy = 0.0
     if underlay_tex:
-        width, height = first_page_w, first_page_h
-        tex_w, tex_h = first_page_w, first_page_h
+        if cover_underlay:
+            width = int(cover_underlay.get("width") or first_page_w)
+            height = int(cover_underlay.get("height") or first_page_h)
+            ox = round((width - first_page_w) / 2.0, 2)
+            oy = round((height - first_page_h) / 2.0, 2)
+        else:
+            width, height = first_page_w, first_page_h
+        tex_w, tex_h = width, height
         board_uv = [0.0, 0.0, float(width), float(height)]
+
+    # Optional script-driven page button & item icon table (e.g. Build Your Vehicle `ii`)
+    script_pages = _find_script_book_pages_table(root_dir)
+    if script_pages and len(script_pages) != len(bg_pages):
+        script_pages = None
+
+    # Build item/block icon stem lookup (preferring /items/ over /blocks/)
+    icon_by_stem: dict[str, dict[str, Any]] = {}
+    if script_pages:
+        for tpath_low, tinfo in tex_lookup.items():
+            stem = Path(tpath_low).stem.lower()
+            is_item = "/items/" in f"/{tpath_low}"
+            is_block = "/blocks/" in f"/{tpath_low}"
+            if stem not in icon_by_stem:
+                icon_by_stem[stem] = tinfo
+            elif is_item and "/items/" not in f"/{icon_by_stem[stem].get('pack_rel_path', '').lower()}":
+                icon_by_stem[stem] = tinfo
+            elif is_block and "/items/" not in f"/{icon_by_stem[stem].get('pack_rel_path', '').lower()}" and "/blocks/" not in f"/{icon_by_stem[stem].get('pack_rel_path', '').lower()}":
+                icon_by_stem[stem] = tinfo
+
+    # Pre-compute panel keys by index so script buttons (`go`, `page`, `home`, `back`) can target exact keys
+    pkeys: list[str] = []
+    seen_pkeys: set[str] = set()
+    for idx, page_tex in enumerate(bg_pages):
+        pkey = Path(page_tex.get("pack_rel_path") or f"page_{idx}").stem
+        if pkey in seen_pkeys:
+            pkey = f"{pkey}_{idx}"
+        seen_pkeys.add(pkey)
+        pkeys.append(pkey)
 
     panels_out: dict[str, dict[str, Any]] = {}
     for idx, page_tex in enumerate(bg_pages):
-        pkey = Path(page_tex.get("pack_rel_path") or f"page_{idx}").stem
-        if pkey in panels_out:
-            pkey = f"{pkey}_{idx}"
+        pkey = pkeys[idx]
         page_slots = list(dynamic_slots)
+        page_buttons = list(slot_buttons)
+
         if underlay_tex:
-            # Draw paper underlay as board, and page_tex (+ optional counts overlay) on top
-            page_slots = [
+            layered: list[dict[str, Any]] = []
+            if cover_underlay:
+                layered.append(
+                    {
+                        "id": "paper_underlay",
+                        "x": ox,
+                        "y": oy,
+                        "w": float(first_page_w),
+                        "h": float(first_page_h),
+                        "kind": "thumb",
+                        "options": [underlay_tex],
+                        "default_idx": 0,
+                    }
+                )
+            layered.append(
                 {
                     "id": f"page_{idx}",
-                    "x": 0.0,
-                    "y": 0.0,
-                    "w": float(width),
-                    "h": float(height),
+                    "x": ox,
+                    "y": oy,
+                    "w": float(first_page_w),
+                    "h": float(first_page_h),
                     "kind": "thumb",
                     "options": [page_tex],
                     "default_idx": 0,
                 }
-            ] + page_slots
+            )
             if idx < len(per_page_overlays) and per_page_overlays[idx]:
-                page_slots.append(
+                layered.append(
                     {
                         "id": f"counts_{idx}",
-                        "x": 0.0,
-                        "y": 0.0,
-                        "w": float(width),
-                        "h": float(height),
+                        "x": ox,
+                        "y": oy,
+                        "w": float(first_page_w),
+                        "h": float(first_page_h),
                         "kind": "value",
                         "options": [per_page_overlays[idx]],
                         "default_idx": 0,
                     }
                 )
+            page_slots = layered + page_slots
+
+        if script_pages:
+            sp = script_pages[idx]
+            # Add clickable page buttons (home / back / go / page / close / ponder)
+            for b_i, b_raw in enumerate(sp.get("b") or []):
+                if not isinstance(b_raw, list) or len(b_raw) < 5:
+                    continue
+                x0, y0, x1, y1, act = float(b_raw[0]), float(b_raw[1]), float(b_raw[2]), float(b_raw[3]), str(b_raw[4])
+                arg = b_raw[5] if len(b_raw) > 5 else None
+                target: str | None = None
+                bid = f"{act}:{arg}" if arg is not None else act
+                if act == "home":
+                    bid = "home"
+                    target = pkeys[0]
+                elif act == "back":
+                    bid = "back"
+                    target = pkeys[0]
+                elif act == "close":
+                    bid = "close"
+                    target = pkeys[0] if idx != 0 else None
+                elif act in ("go", "page") and isinstance(arg, int) and 0 <= arg < len(pkeys):
+                    target = pkeys[arg]
+                elif act == "ponder":
+                    bid = f"3D拼装演示:{arg}"
+                page_buttons.append(
+                    {
+                        "id": bid if bid else f"btn_{b_i}",
+                        "x": ox + x0,
+                        "y": oy + y0,
+                        "w": max(4.0, x1 - x0),
+                        "h": max(4.0, y1 - y0),
+                        "target_panel": target,
+                        "uv_normal": None,
+                        "uv_hover": None,
+                        "uv_on": None,
+                        "uv_content": None,
+                        "hidden_default": False,
+                    }
+                )
+            # Add RP item/block icons on the page
+            for ic_i, ic_raw in enumerate(sp.get("i") or []):
+                if not isinstance(ic_raw, list) or len(ic_raw) < 4 or not isinstance(ic_raw[3], str):
+                    continue
+                cx, cy, sz, item_id = float(ic_raw[0]), float(ic_raw[1]), float(ic_raw[2]), ic_raw[3]
+                short = item_id.split(":")[-1].lower()
+                icon_tex = icon_by_stem.get(short)
+                if icon_tex:
+                    page_slots.append(
+                        {
+                            "id": f"icon_{ic_i}_{short}",
+                            "x": ox + cx - sz / 2.0,
+                            "y": oy + cy - sz / 2.0,
+                            "w": sz,
+                            "h": sz,
+                            "kind": "value",
+                            "options": [icon_tex],
+                            "default_idx": 0,
+                        }
+                    )
+
         panels_out[pkey] = {
             "key": pkey,
             "id": f"{ident}:{pkey}",
@@ -1510,9 +1688,9 @@ def _extract_generic_rp_panel_bundle(
             "tex_w": tex_w,
             "tex_h": tex_h,
             "board_uv": board_uv,
-            "base_texture": underlay_tex or page_tex,
+            "base_texture": cover_underlay or underlay_tex or page_tex,
             "lang_textures": {},
-            "buttons": slot_buttons,
+            "buttons": page_buttons,
             "decors": [],
             "dynamic_slots": page_slots,
         }
