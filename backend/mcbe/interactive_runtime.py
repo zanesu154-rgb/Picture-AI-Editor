@@ -573,10 +573,14 @@ def _apply_open_book_pose(root_dir: Path, desc: dict[str, Any], geometry_3d: dic
                     and any(len(c.get("size") or []) == 3 and float(c["size"][1]) == 0.0 for c in (b.get("cubes") or []))
                 ]
                 if len(z_hinged) >= 2:
+                    # Keep front_loading parallel to front_cover (160° vs 159°) so the thin page plane never clips through the cover
+                    fl = bone_by_name.get("front_loading")
+                    if fl and abs(fl["rotation"][2] - 159.0) < 0.5:
+                        fl["rotation"][2] = 160.0
                     parent_name = z_hinged[0].get("parent")
                     target_root = bone_by_name.get(parent_name) if parent_name else None
                     if target_root and target_root["rotation"] == [0.0, 0.0, 0.0]:
-                        target_root["rotation"] = [-90.0, -90.0, 0.0]
+                        target_root["rotation"] = [90.0, 90.0, 0.0]
                 return
 
 
