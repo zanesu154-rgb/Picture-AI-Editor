@@ -32,14 +32,16 @@ function applyFaceUv(
   // Three.js BoxGeometry face order: 0:+X(east), 1:-X(west), 2:+Y(up), 3:-Y(down), 4:+Z(south), 5:-Z(north)
   let u0 = u / tw;
   let u1 = (u + uw) / tw;
-  const v0 = 1 - v / th;
-  const v1 = 1 - (v + vh) / th;
-  // Because X is negated when converting Bedrock (+X left) to Three.js (+X right),
-  // top (+Y) and bottom (-Y) faces must swap u0/u1 to keep outer/inner edges and text un-mirrored.
+  let v0 = 1 - v / th;
+  let v1 = 1 - (v + vh) / th;
+  // Bedrock up (+Y) and down (-Y) face UVs are rotated 180° relative to Three.js BoxGeometry after X-negation.
   if (faceIdx === 2 || faceIdx === 3) {
-    const tmp = u0;
+    const tmpU = u0;
     u0 = u1;
-    u1 = tmp;
+    u1 = tmpU;
+    const tmpV = v0;
+    v0 = v1;
+    v1 = tmpV;
   }
   const base = faceIdx * 4;
   // Standard BoxGeometry quad vertex order: (top-left, top-right, bottom-left, bottom-right)
