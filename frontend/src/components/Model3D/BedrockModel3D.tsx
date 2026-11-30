@@ -125,13 +125,23 @@ export function BedrockModel3D({
 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [autoRotate, setAutoRotate] = useState(autoRotateDefault);
+  const [unlitEmissive, setUnlitEmissive] = useState(true);
+  const [alphaBoost, setAlphaBoost] = useState<number>(0); // 0 = auto-detect low-alpha UI PNGs
+  const [detectedLowAlpha, setDetectedLowAlpha] = useState(false);
+  const [isolatedBone, setIsolatedBone] = useState<string>('__all__');
   const autoRotateRef = useRef(autoRotateDefault);
-  const orbitRef = useRef({ yaw: 0.55, pitch: 0.25, dist: 38 });
+  const orbitRef = useRef({ yaw: 0.35, pitch: 0.22, dist: 38 });
   const dragRef = useRef<{ x: number; y: number } | null>(null);
+
+  const visibleBoneNames = geometry.bones.filter((b) => b.cubes.length > 0).map((b) => b.name);
 
   useEffect(() => {
     autoRotateRef.current = autoRotate;
   }, [autoRotate]);
+
+  useEffect(() => {
+    setIsolatedBone('__all__');
+  }, [geometry.identifier]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -148,32 +158,74 @@ export function BedrockModel3D({
     host.innerHTML = '';
     host.appendChild(renderer.domElement);
 
-    // Minecraft-style clean lighting
-    scene.add(new THREE.AmbientLight(0xffffff, 0.85));
-    const dir1 = new THREE.DirectionalLight(0xffffff, 0.55);
+    scene.add(new THREE.AmbientLight(0xffffff, 0.9));
+    const dir1 = new THREE.DirectionalLight(0xffffff, 0.5);
     dir1.position.set(20, 40, 30);
     scene.add(dir1);
-    const dir2 = new THREE.DirectionalLight(0xd8c8ff, 0.3);
-    dir2.position.set(-25, -10, -20);
-    scene.add(dir2);
 
-    // Load crisp pixel-art texture
-    const loader = new THREE.TextureLoader();
-    loader.setCrossOrigin('anonymous');
-    const tex = loader.load(textureUrl);
-    tex.magFilter = THREE.NearestFilter;
-    tex.minFilter = THREE.NearestFilter;
-    tex.generateMipmaps = false;
-    tex.colorSpace = THREE.SRGBColorSpace;
+    // Load texture via Image + offscreen canvas so we can auto-compensate low-alpha UI textures (e.g. eb_panel_menu)
+    const canvasTex = new THREE.CanvasTexture(document.createElement('canvas'));
+    canvasTex.magFilter = THREE.NearestFilter;
+    canvasTex.minFilter = THREE.NearestFilter;
+    canvasTex.generateMipmaps = false;
+    canvasTex.colorSpace = THREE.SRGBColorSpace;
 
-    const material = new THREE.MeshLambertMaterial({
-      map: tex,
-      transparent: true,
-      alphaTest: 0.08,
-      side: THREE.DoubleSide,
-    });
+    let disposed = false;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (disposed) return;
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth || 1;
+      c.height = img.naturalHeight || 1;
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0);
 
-    // Build nested Bedrock bone hierarchy
+      const idata = ctx.getImageData(0, 0, c.width, c.height);
+      const d = idata.data;
+      let nonZeroCount = 0;
+      let alphaSum = 0;
+      for (let i = 3; i < d.length; i += 4) {
+        if (d[i] > 2) {
+          nonZeroCount++;
+          alphaSum += d[i];
+        }
+      }
+      const avgAlpha = nonZeroCount > 0 ? alphaSum / nonZeroCount : 255;
+      const isLowAlpha = avgAlpha < 135;
+      setDetectedLowAlpha(isLowAlpha);
+
+      // Apply auto or manual alpha/exposure boost so low-alpha UI panels render crisp and bright
+      const effectiveBoost = alphaBoost > 0 ? alphaBoost : isLowAlpha ? Math.min(8, 255 / Math.max(16, avgAlpha)) : 1;
+      if (effectiveBoost > 1.05) {
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i + 3] > 2) {
+            d[i + 3] = Math.min(255, Math.round(d[i + 3] * effectiveBoost));
+          }
+        }
+        ctx.putImageData(idata, 0, 0);
+      }
+
+      canvasTex.image = c;
+      canvasTex.needsUpdate = true;
+    };
+    img.src = textureUrl;
+
+    const material = unlitEmissive
+      ? new THREE.MeshBasicMaterial({
+          map: canvasTex,
+          transparent: true,
+          alphaTest: 0.01,
+          side: THREE.DoubleSide,
+        })
+      : new THREE.MeshLambertMaterial({
+          map: canvasTex,
+          transparent: true,
+          alphaTest: 0.01,
+          side: THREE.DoubleSide,
+        });
+
     const rootGroup = new THREE.Group();
     const boneGroups = new Map<string, { group: THREE.Group; pivot: [number, number, number] }>();
 
@@ -204,12 +256,13 @@ export function BedrockModel3D({
         rootGroup.add(entry.group);
       }
 
-      for (const cube of bone.cubes) {
-        entry.group.add(buildCubeMesh(cube, geometry.texture_width, geometry.texture_height, material, bone.pivot));
+      if (isolatedBone === '__all__' || isolatedBone === bone.name) {
+        for (const cube of bone.cubes) {
+          entry.group.add(buildCubeMesh(cube, geometry.texture_width, geometry.texture_height, material, bone.pivot));
+        }
       }
     }
 
-    // Center model and auto-fit camera distance
     const box = new THREE.Box3().setFromObject(rootGroup);
     const center = new THREE.Vector3();
     const size = new THREE.Vector3();
@@ -219,7 +272,7 @@ export function BedrockModel3D({
     scene.add(rootGroup);
 
     const maxDim = Math.max(size.x, size.y, size.z, 8);
-    orbitRef.current = { yaw: 0.55, pitch: 0.28, dist: maxDim * 2.1 };
+    orbitRef.current = { yaw: 0.35, pitch: 0.22, dist: maxDim * 2.0 };
 
     let raf = 0;
     const animate = () => {
@@ -241,21 +294,23 @@ export function BedrockModel3D({
 
     const onResize = () => {
       if (!host) return;
-      const w = host.clientWidth || 640;
-      camera.aspect = w / height;
+      const w = host.clientWidth || 320;
+      const h = embedded ? host.clientHeight || 240 : height;
+      camera.aspect = w / h;
       camera.updateProjectionMatrix();
-      renderer.setSize(w, height);
+      renderer.setSize(w, h);
     };
     window.addEventListener('resize', onResize);
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', onResize);
-      tex.dispose();
+      canvasTex.dispose();
       material.dispose();
       renderer.dispose();
     };
-  }, [geometry, textureUrl, height]);
+  }, [geometry, textureUrl, height, embedded, unlitEmissive, alphaBoost, isolatedBone]);
 
   return (
     <div
@@ -297,24 +352,60 @@ export function BedrockModel3D({
 
       {!embedded && (
         <>
-          <div className="pointer-events-none absolute left-3 top-3 rounded bg-black/50 px-2.5 py-1 text-[11px] text-slate-300 backdrop-blur-xs">
-            {geometry.identifier} · 拖拽旋转 3D 视角 · 滚轮缩放
+          <div className="pointer-events-none absolute left-3 top-3 rounded bg-black/55 px-2.5 py-1 text-[11px] text-slate-300 backdrop-blur-xs">
+            {geometry.identifier} · 拖拽旋转 · 滚轮缩放
+            {detectedLowAlpha && <span className="ml-1.5 text-amber-300">（已自动提亮低 Alpha 贴图）</span>}
           </div>
 
-          <div className="absolute right-3 top-3 flex items-center gap-1.5">
+          <div className="absolute right-3 top-3 flex flex-wrap items-center gap-1.5">
+            {visibleBoneNames.length > 1 && (
+              <select
+                value={isolatedBone}
+                onChange={(e) => setIsolatedBone(e.target.value)}
+                title="单独查看某个骨骼图层（适合多面板悬浮菜单）"
+                className="max-w-[140px] rounded bg-black/70 px-2 py-1 text-[11px] text-amber-200 outline-none"
+              >
+                <option value="__all__">全部骨骼 ({visibleBoneNames.length})</option>
+                {visibleBoneNames.map((bn) => (
+                  <option key={bn} value={bn}>
+                    仅显示: {bn}
+                  </option>
+                ))}
+              </select>
+            )}
+            <label className="flex items-center gap-1 rounded bg-black/65 px-2 py-1 text-[11px] text-slate-200">
+              <span>曝光α</span>
+              <input
+                type="range"
+                min={0}
+                max={6}
+                step={0.5}
+                value={alphaBoost}
+                onChange={(e) => setAlphaBoost(parseFloat(e.target.value))}
+                className="w-14 accent-amber-400"
+                title="0 = 自动检测低 Alpha 提亮；拖动可手动增强透明度/曝光"
+              />
+            </label>
+            <button
+              onClick={() => setUnlitEmissive((v) => !v)}
+              className="rounded bg-black/65 px-2 py-1 text-[11px] text-slate-200 hover:bg-black/85"
+              title="切换自发光(Unlit)与光照模式"
+            >
+              {unlitEmissive ? '自发光' : '光照'}
+            </button>
             <button
               onClick={() => setAutoRotate((v) => !v)}
-              className="flex items-center gap-1 rounded bg-black/60 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-black/80"
+              className="flex items-center gap-1 rounded bg-black/65 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-black/85"
             >
               {autoRotate ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-              {autoRotate ? '暂停旋转' : '自动旋转'}
+              {autoRotate ? '暂停' : '旋转'}
             </button>
             <button
               onClick={() => {
-                orbitRef.current.yaw = 0.55;
-                orbitRef.current.pitch = 0.28;
+                orbitRef.current.yaw = 0.35;
+                orbitRef.current.pitch = 0.22;
               }}
-              className="rounded bg-black/60 p-1.5 text-slate-200 hover:bg-black/80"
+              className="rounded bg-black/65 p-1.5 text-slate-200 hover:bg-black/85"
               title="重置 3D 视角"
             >
               <RotateCcw className="h-3 w-3" />

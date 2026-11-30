@@ -216,8 +216,12 @@ def _find_candidate_guidebooks(root_dir: Path) -> list[dict[str, Any]]:
 
         # Type B: 3D Entity or Attachable Flip-Page Book (e.g., More Biomes, SoulCraft, BaDiErQi, QingSongJianZao, ZaiJuGongFang)
         if is_book_named and len(texs) >= 2:
-            # Skip tiny cover/icon helper entities if there's a real multi-page book
+            # Skip tiny cover/icon/hand-prop entities if they aren't real multi-page books
             if any(x in low_ident for x in ("_cover", "_icon", "_hand")) and len(texs) < 5:
+                continue
+            # Also skip attachables whose primary geometry is a closed hand-held prop (`_hand`)
+            geo_blob = " ".join(str(v).lower() for v in geos.values())
+            if "_hand" in geo_blob and len(texs) <= 3:
                 continue
             seen_ids.add(ident)
             score = 100 + len(texs)
@@ -289,6 +293,88 @@ def list_interactive_guidebook_items(
     return items
 
 
+def _extract_vec3_pose(val: Any) -> list[float] | None:
+    """Extract a static or final-keyframe [x, y, z] numeric vector from a Bedrock animation property."""
+    if isinstance(val, list) and len(val) == 3:
+        try:
+            return [float(val[0]), float(val[1]), float(val[2])]
+        except (TypeError, ValueError):
+            return None
+    if isinstance(val, dict) and val:
+        # Pick the last numeric timestamp keyframe (opened state)
+        best_ts = -1.0
+        best_v: Any = None
+        for k, v in val.items():
+            try:
+                ts = float(k)
+            except (TypeError, ValueError):
+                continue
+            if ts >= best_ts:
+                best_ts = ts
+                best_v = v
+        if isinstance(best_v, dict):
+            best_v = best_v.get("post") or best_v.get("pre")
+        if isinstance(best_v, list) and len(best_v) == 3:
+            try:
+                return [float(best_v[0]), float(best_v[1]), float(best_v[2])]
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _apply_open_book_pose(root_dir: Path, desc: dict[str, Any], geometry_3d: dict[str, Any]) -> None:
+    """Find an 'open' or 'idle' animation for a 3D book and apply its final bone rotations so the book opens flat."""
+    anims_map = desc.get("animations")
+    if not isinstance(anims_map, dict) or not anims_map:
+        return
+    # Prefer animations named open / read / idle / book (avoid close, flip, sound, hold, fly)
+    preferred: list[str] = []
+    for ak, av in anims_map.items():
+        if not isinstance(av, str):
+            continue
+        low = f"{ak} {av}".lower()
+        if any(bad in low for bad in ("close", "flip", "sound", "hold_", "fly", "intro")):
+            continue
+        if any(good in low for good in ("open", "idle", "read", "spread", ".book")):
+            preferred.append(av)
+    if not preferred:
+        return
+
+    # Prioritize 'open' over 'idle'
+    preferred.sort(key=lambda s: (0 if "open" in s.lower() else 1))
+    bone_by_name = {b["name"]: b for b in geometry_3d.get("bones") or []}
+
+    for p in root_dir.rglob("*.json"):
+        rel = p.relative_to(root_dir).as_posix().lower()
+        if "/animations/" not in f"/{rel}" and not rel.startswith("animations/"):
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        if not any(aid in txt for aid in preferred):
+            continue
+        res = parse_jsonc(txt)
+        anims = (res.data or {}).get("animations") if isinstance(res.data, dict) else None
+        if not isinstance(anims, dict):
+            continue
+        for aid in preferred:
+            aobj = anims.get(aid)
+            if not isinstance(aobj, dict):
+                continue
+            bones_anim = aobj.get("bones")
+            if not isinstance(bones_anim, dict):
+                continue
+            applied = False
+            for bname, bprops in bones_anim.items():
+                if bname not in bone_by_name or not isinstance(bprops, dict):
+                    continue
+                rot = _extract_vec3_pose(bprops.get("rotation"))
+                if rot:
+                    cur = bone_by_name[bname]["rotation"]
+                    bone_by_name[bname]["rotation"] = [cur[0] + rot[0], cur[1] + rot[1], cur[2] + rot[2]]
+                    applied = True
+            if applied:
+                return
+
+
 def _extract_flipbook_bundle(
     root_dir: Path,
     desc: dict[str, Any],
@@ -324,6 +410,7 @@ def _extract_flipbook_bundle(
             if isinstance(res.data, dict):
                 geometry_3d = _extract_full_3d_geo(res.data, geo_id)
                 if geometry_3d:
+                    _apply_open_book_pose(root_dir, desc, geometry_3d)
                     break
 
     # Collect page textures (filtering out UI cursor/highlight/empty helpers)
