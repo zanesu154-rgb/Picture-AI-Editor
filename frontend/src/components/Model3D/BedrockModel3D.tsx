@@ -378,9 +378,9 @@ export function BedrockModel3D({
           const deg = startDeg + (endDeg - startDeg) * ease;
           flipBone.group.rotation.y = -deg * DEG2RAD;
         } else if (zFlipBone) {
-          // Z-hinged book flip (More Biomes middle_loading swings 1° <-> 199° across the spine)
-          const startDeg = fa.dir === 1 ? 1 : 199;
-          const endDeg = fa.dir === 1 ? 199 : 1;
+          // Z-hinged book flip (More Biomes middle_loading sweeps through the FRONT arc -1° <-> -159° toward the viewer)
+          const startDeg = fa.dir === 1 ? -1 : -159;
+          const endDeg = fa.dir === 1 ? -159 : -1;
           const deg = startDeg + (endDeg - startDeg) * ease;
           zFlipBone.group.rotation.z = -deg * DEG2RAD;
         } else if (swingPageBone) {
