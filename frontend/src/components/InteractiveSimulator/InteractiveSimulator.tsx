@@ -17,6 +17,7 @@ import {
 import { api, BedrockGeo3D, InteractiveGuidebookBundle } from '../../api/client';
 import { evalMolang, evalPartVisibility, MolangVars } from '../../utils/molang';
 import { BedrockModel3D } from '../Model3D/BedrockModel3D';
+import { FloatingPanelView } from './FloatingPanelView';
 
 interface Props {
   open: boolean;
@@ -196,8 +197,8 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
         e.preventDefault();
       }
       const k = e.key.toLowerCase();
-      if (k === 'arrowleft' || k === 'a') moveLeft();
-      else if (k === 'arrowright' || k === 'd') moveRight();
+      if (k === 'arrowleft' || k === 'a' || (bundle?.mode === 'flipbook_3d' && k === 'q')) moveLeft();
+      else if (k === 'arrowright' || k === 'd' || (bundle?.mode === 'flipbook_3d' && k === 'e')) moveRight();
       else if (k === 'arrowup' || k === 'w') moveUp();
       else if (k === 'arrowdown' || k === 's') moveDown();
       else if (k === 'enter' || k === 'e') actionEnter();
@@ -205,7 +206,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, moveLeft, moveRight, moveUp, moveDown, actionEnter, actionBack, onClose]);
+  }, [open, bundle?.mode, moveLeft, moveRight, moveUp, moveDown, actionEnter, actionBack, onClose]);
 
   // Animate q.life_time for Mode A scrolling background
   useEffect(() => {
@@ -579,6 +580,19 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
             </div>
           ) : error ? (
             <div className="flex flex-1 items-center justify-center py-24 text-sm text-rose-400">{error}</div>
+          ) : bundle?.mode === 'floating_panel' ? (
+            /* ==================== MODE C: INTERACTIVE FLOATING PANEL MENU ==================== */
+            <div className="flex-1">
+              <FloatingPanelView
+                projectId={projectId}
+                bundle={bundle}
+                useLocalized={useLocalized}
+                onJumpToTexture={(tid) => {
+                  onJumpToTexture(tid);
+                  onClose();
+                }}
+              />
+            </div>
           ) : bundle?.mode === 'flipbook_3d' ? (
             /* ==================== MODE B: 3D FLIPBOOK SIMULATOR ==================== */
             <div className="flex flex-1 flex-col gap-3">
@@ -589,6 +603,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
                     onClick={moveLeft}
                     disabled={flipPageIdx <= 0}
                     className="flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                    title="左键(攻击) / A / Q / ←"
                   >
                     <ArrowLeft className="h-3.5 w-3.5" /> 上一页
                   </button>
@@ -599,6 +614,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
                     onClick={moveRight}
                     disabled={flipPageIdx >= flipPages.length - 1}
                     className="flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                    title="右键(交互) / D / E / →"
                   >
                     下一页 <ArrowRight className="h-3.5 w-3.5" />
                   </button>
@@ -665,14 +681,24 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
                 <div className="flex-1">
                   {flipView === '3d' && bundle.geometry_3d ? (
                     <BedrockModel3D
-                      key={bundle.geometry_3d.identifier + curFlipTexUrl}
+                      key={bundle.geometry_3d.identifier}
                       geometry={bundle.geometry_3d}
                       textureUrl={curFlipTexUrl}
                       height={470}
                       autoRotateDefault={false}
+                      onLeftClick={moveLeft}
+                      onRightClick={moveRight}
                     />
                   ) : (
-                    <div className="checker-bg flex h-[470px] items-center justify-center overflow-auto rounded-xl border border-slate-800 p-4">
+                    <div
+                      onClick={moveLeft}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        moveRight();
+                      }}
+                      title="左键(攻击) 上一页 · 右键(交互) 下一页"
+                      className="checker-bg flex h-[470px] cursor-pointer items-center justify-center overflow-auto rounded-xl border border-slate-800 p-4 select-none"
+                    >
                       <img
                         src={curFlipTexUrl}
                         alt={currentFlipPage.label}
@@ -683,16 +709,19 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
                 </div>
               )}
 
-              {/* Quick page slider + strip */}
-              <div className="flex items-center gap-3 rounded-lg border border-slate-800 bg-[#161926] px-3 py-2">
+              {/* Quick page slider + controls hint */}
+              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-800 bg-[#161926] px-3 py-2">
                 <input
                   type="range"
                   min={0}
                   max={Math.max(0, flipPages.length - 1)}
                   value={flipPageIdx}
                   onChange={(e) => setFlipPageIdx(parseInt(e.target.value, 10))}
-                  className="flex-1 accent-amber-500"
+                  className="min-w-[160px] flex-1 accent-amber-500"
                 />
+                <span className="text-[11px] text-emerald-300">
+                  操作：左键(攻击)/A/Q/← 上一页 · 右键(交互)/D/E/→ 下一页 · 拖拽旋转
+                </span>
                 {currentFlipPage && (
                   <span className="font-mono text-[11px] text-slate-400">
                     {currentFlipPage.pack_rel_path} ({currentFlipPage.width}×{currentFlipPage.height})

@@ -137,8 +137,55 @@ export interface FlipbookPage {
   locale: string;
 }
 
+export interface FloatingPanelTexRef {
+  id: string;
+  pack_rel_path?: string;
+  path?: string;
+  width?: number;
+  height?: number;
+  active_version_id: string | null;
+}
+
+export interface FloatingPanelButton {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  target_panel: string | null;
+  uv_normal: [number, number, number, number] | null;
+  uv_hover: [number, number, number, number] | null;
+  uv_on: [number, number, number, number] | null;
+  uv_content: [number, number, number, number] | null;
+  hidden_default?: boolean;
+}
+
+export interface FloatingPanelDecor {
+  name: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  uv: [number, number, number, number];
+  is_text_pass: boolean;
+}
+
+export interface FloatingPanelDef {
+  key: string;
+  id: string;
+  width: number;
+  height: number;
+  tex_w: number;
+  tex_h: number;
+  board_uv: [number, number, number, number] | null;
+  base_texture: FloatingPanelTexRef | null;
+  lang_textures: Record<string, FloatingPanelTexRef>;
+  buttons: FloatingPanelButton[];
+  decors: FloatingPanelDecor[];
+}
+
 export interface InteractiveGuidebookBundle {
-  mode: 'ui_layers' | 'flipbook_3d';
+  mode: 'ui_layers' | 'flipbook_3d' | 'floating_panel';
   identifier: string;
   // ui_layers fields
   textures?: Record<
@@ -198,6 +245,9 @@ export interface InteractiveGuidebookBundle {
   pages?: FlipbookPage[];
   locales?: string[];
   default_locale?: string;
+  // floating_panel fields
+  home_panel?: string;
+  panels?: Record<string, FloatingPanelDef>;
 }
 
 export interface BedrockGeo3D {

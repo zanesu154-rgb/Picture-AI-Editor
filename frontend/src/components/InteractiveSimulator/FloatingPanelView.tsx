@@ -1,0 +1,432 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, ExternalLink, Home, Layers, MousePointerClick } from 'lucide-react';
+import { api, FloatingPanelButton, FloatingPanelTexRef, InteractiveGuidebookBundle } from '../../api/client';
+
+interface Props {
+  projectId: string;
+  bundle: InteractiveGuidebookBundle;
+  useLocalized: boolean;
+  onJumpToTexture: (textureId: string) => void;
+}
+
+/**
+ * Load an image URL into an offscreen canvas with automatic low-alpha compensation
+ * (e.g. QingSongJianZao panel language overlays have alpha ~30/255 in PNG and are boosted in-game).
+ */
+function loadBoostedCanvas(
+  url: string,
+  manualBoost: number,
+  onReady: (canvas: HTMLCanvasElement, wasLowAlpha: boolean) => void
+): () => void {
+  let cancelled = false;
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    if (cancelled) return;
+    const c = document.createElement('canvas');
+    c.width = img.naturalWidth || 1;
+    c.height = img.naturalHeight || 1;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+    ctx.drawImage(img, 0, 0);
+    let wasLowAlpha = false;
+    try {
+      const idata = ctx.getImageData(0, 0, c.width, c.height);
+      const d = idata.data;
+      let nz = 0;
+      let aSum = 0;
+      for (let i = 3; i < d.length; i += 4) {
+        if (d[i] > 2) {
+          nz++;
+          aSum += d[i];
+        }
+      }
+      const avgA = nz > 0 ? aSum / nz : 255;
+      wasLowAlpha = avgA < 135;
+      const boost = manualBoost > 0 ? manualBoost : wasLowAlpha ? Math.min(9, 255 / Math.max(12, avgA)) : 1;
+      if (boost > 1.05) {
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i + 3] > 2) {
+            d[i + 3] = Math.min(255, Math.round(d[i + 3] * boost));
+          }
+        }
+        ctx.putImageData(idata, 0, 0);
+      }
+    } catch {
+      // Ignore CORS/taint errors; draw unmodified image
+    }
+    onReady(c, wasLowAlpha);
+  };
+  img.src = url;
+  return () => {
+    cancelled = true;
+  };
+}
+
+export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTexture }: Props) {
+  const panels = bundle.panels || {};
+  const panelKeys = useMemo(() => Object.keys(panels), [panels]);
+  const homeKey = bundle.home_panel && panels[bundle.home_panel] ? bundle.home_panel : panelKeys[0] || 'menu';
+
+  const [currentKey, setCurrentKey] = useState(homeKey);
+  const [history, setHistory] = useState<string[]>([]);
+  const [locale, setLocale] = useState(bundle.default_locale || 'en');
+  const [hoveredBtn, setHoveredBtn] = useState<FloatingPanelButton | null>(null);
+  const [activeBtns, setActiveBtns] = useState<Record<string, boolean>>({ 'mode:wall': true });
+  const [alphaBoost, setAlphaBoost] = useState<number>(0); // 0 = auto
+  const [lowAlphaDetected, setLowAlphaDetected] = useState(false);
+
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [baseCanvas, setBaseCanvas] = useState<HTMLCanvasElement | null>(null);
+  const [langCanvas, setLangCanvas] = useState<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    setCurrentKey(homeKey);
+    setHistory([]);
+    setLocale(bundle.default_locale || 'en');
+  }, [homeKey, bundle.default_locale]);
+
+  const panel = panels[currentKey] || panels[homeKey];
+
+  const texUrl = useCallback(
+    (ref: FloatingPanelTexRef | null | undefined) => {
+      if (!ref) return null;
+      return useLocalized && ref.active_version_id
+        ? api.versionImageUrl(projectId, ref.id, ref.active_version_id)
+        : api.originalImageUrl(projectId, ref.id);
+    },
+    [projectId, useLocalized]
+  );
+
+  const baseUrl = texUrl(panel?.base_texture);
+  const langRef = panel?.lang_textures?.[locale] || Object.values(panel?.lang_textures || {})[0] || null;
+  const langUrl = texUrl(langRef);
+
+  useEffect(() => {
+    setBaseCanvas(null);
+    if (!baseUrl) return;
+    return loadBoostedCanvas(baseUrl, alphaBoost, (c, low) => {
+      setBaseCanvas(c);
+      if (low) setLowAlphaDetected(true);
+    });
+  }, [baseUrl, alphaBoost]);
+
+  useEffect(() => {
+    setLangCanvas(null);
+    if (!langUrl) return;
+    return loadBoostedCanvas(langUrl, alphaBoost, (c, low) => {
+      setLangCanvas(c);
+      if (low) setLowAlphaDetected(true);
+    });
+  }, [langUrl, alphaBoost]);
+
+  const navigateTo = useCallback(
+    (targetKey: string) => {
+      if (!panels[targetKey] || targetKey === currentKey) return;
+      setHistory((prev) => [...prev, currentKey]);
+      setCurrentKey(targetKey);
+      setHoveredBtn(null);
+    },
+    [panels, currentKey]
+  );
+
+  const goBack = useCallback(() => {
+    setHistory((prev) => {
+      if (prev.length === 0) {
+        if (currentKey !== homeKey) setCurrentKey(homeKey);
+        return prev;
+      }
+      const next = prev.slice(0, -1);
+      setCurrentKey(prev[prev.length - 1]);
+      setHoveredBtn(null);
+      return next;
+    });
+  }, [currentKey, homeKey]);
+
+  const handleButtonActivate = useCallback(
+    (btn: FloatingPanelButton) => {
+      if (btn.target_panel && panels[btn.target_panel]) {
+        if (btn.id === 'back' && history.length > 0) {
+          goBack();
+        } else {
+          navigateTo(btn.target_panel);
+        }
+        return;
+      }
+      // Toggle visual active state (radio behavior for mode:*, toggle for others)
+      setActiveBtns((prev) => {
+        const next = { ...prev };
+        if (btn.id.startsWith('mode:')) {
+          for (const k of Object.keys(next)) {
+            if (k.startsWith('mode:')) delete next[k];
+          }
+          next[btn.id] = true;
+        } else {
+          next[btn.id] = !next[btn.id];
+        }
+        return next;
+      });
+    },
+    [panels, history.length, goBack, navigateTo]
+  );
+
+  // Render floating panel onto 2D canvas
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !panel) return;
+    const scale = 2;
+    canvas.width = panel.width * scale;
+    canvas.height = panel.height * scale;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    const drawSprite = (
+      src: HTMLCanvasElement | null,
+      uv: [number, number, number, number] | null | undefined,
+      dx: number,
+      dy: number,
+      dw: number,
+      dh: number
+    ) => {
+      if (!src || !uv) return;
+      const sxRatio = src.width / Math.max(1, panel.tex_w);
+      const syRatio = src.height / Math.max(1, panel.tex_h);
+      const sx = uv[0] * sxRatio;
+      const sy = uv[1] * syRatio;
+      const sw = uv[2] * sxRatio;
+      const sh = uv[3] * syRatio;
+      if (sw <= 0 || sh <= 0) return;
+      ctx.drawImage(src, sx, sy, sw, sh, dx * scale, dy * scale, dw * scale, dh * scale);
+    };
+
+    // 1. Panel board background
+    if (panel.board_uv) {
+      drawSprite(baseCanvas, panel.board_uv, 0, 0, panel.width, panel.height);
+    }
+
+    // 2. Buttons (tiles)
+    for (const btn of panel.buttons) {
+      if (btn.hidden_default) continue;
+      const isHover = hoveredBtn?.id === btn.id;
+      const isOn = Boolean(activeBtns[btn.id]);
+      drawSprite(baseCanvas, btn.uv_normal, btn.x, btn.y, btn.w, btn.h);
+      if (isOn && btn.uv_on) {
+        drawSprite(baseCanvas, btn.uv_on, btn.x, btn.y, btn.w, btn.h);
+      }
+      if (isHover && btn.uv_hover) {
+        drawSprite(baseCanvas, btn.uv_hover, btn.x, btn.y, btn.w, btn.h);
+      }
+      if (btn.uv_content) {
+        drawSprite(baseCanvas, btn.uv_content, btn.x, btn.y, btn.w, btn.h);
+      }
+      if (isHover) {
+        ctx.save();
+        ctx.strokeStyle = btn.target_panel ? '#34d399' : '#fbbf24';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(btn.x * scale + 1, btn.y * scale + 1, btn.w * scale - 2, btn.h * scale - 2);
+        ctx.restore();
+      }
+    }
+
+    // 3. Static on-board decors & localized text overlays
+    for (const dec of panel.decors) {
+      const src = dec.is_text_pass ? langCanvas : baseCanvas;
+      drawSprite(src, dec.uv, dec.x, dec.y, dec.w, dec.h);
+    }
+  }, [panel, baseCanvas, langCanvas, hoveredBtn, activeBtns]);
+
+  const hitTestButton = (e: React.MouseEvent<HTMLCanvasElement>): FloatingPanelButton | null => {
+    if (!panel || !canvasRef.current) return null;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const px = ((e.clientX - rect.left) / Math.max(1, rect.width)) * panel.width;
+    const py = ((e.clientY - rect.top) / Math.max(1, rect.height)) * panel.height;
+    for (let i = panel.buttons.length - 1; i >= 0; i--) {
+      const b = panel.buttons[i];
+      if (b.hidden_default) continue;
+      if (px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h) {
+        return b;
+      }
+    }
+    return null;
+  };
+
+  if (!panel) {
+    return <div className="py-20 text-center text-sm text-slate-400">未找到可用的悬浮菜单定义</div>;
+  }
+
+  const navButtons = panel.buttons.filter((b) => !b.hidden_default && b.target_panel && panels[b.target_panel]);
+  const referencedTexs: { label: string; ref: FloatingPanelTexRef }[] = [];
+  if (panel.base_texture) referencedTexs.push({ label: '面板底图/图标', ref: panel.base_texture });
+  if (langRef) referencedTexs.push({ label: `语言文字层 (${locale})`, ref: langRef });
+
+  return (
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_280px]">
+      <div className="flex flex-col items-center gap-3">
+        {/* Top bar: panel switcher, history, locale, exposure */}
+        <div className="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 text-xs">
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={goBack}
+              disabled={history.length === 0 && currentKey === homeKey}
+              className="flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+              title="返回上一级菜单"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" /> 返回
+            </button>
+            <button
+              onClick={() => {
+                setCurrentKey(homeKey);
+                setHistory([]);
+              }}
+              disabled={currentKey === homeKey}
+              className="flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+              title="回到主菜单"
+            >
+              <Home className="h-3.5 w-3.5" /> 主菜单
+            </button>
+            <select
+              value={currentKey}
+              onChange={(e) => navigateTo(e.target.value)}
+              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-amber-200 outline-none"
+            >
+              {panelKeys.map((k) => (
+                <option key={k} value={k}>
+                  面板: {k} ({panels[k].id})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {(bundle.locales?.length || 0) > 0 && (
+              <select
+                value={locale}
+                onChange={(e) => setLocale(e.target.value)}
+                className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200 outline-none"
+              >
+                {bundle.locales!.map((loc) => (
+                  <option key={loc} value={loc}>
+                    语言: {loc}
+                  </option>
+                ))}
+              </select>
+            )}
+            <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
+              <span>曝光α</span>
+              <input
+                type="range"
+                min={0}
+                max={8}
+                step={0.5}
+                value={alphaBoost}
+                onChange={(e) => setAlphaBoost(parseFloat(e.target.value))}
+                className="w-16 accent-amber-400"
+                title="0 = 自动检测低 Alpha 提亮；拖动可手动调整透明度增强"
+              />
+            </label>
+          </div>
+        </div>
+
+        {/* Interactive Floating Panel Canvas */}
+        <div className="relative flex w-full items-center justify-center rounded-xl border border-slate-800 bg-gradient-to-b from-[#1a1625] to-[#0f111a] p-4">
+          <canvas
+            ref={canvasRef}
+            onMouseMove={(e) => setHoveredBtn(hitTestButton(e))}
+            onMouseLeave={() => setHoveredBtn(null)}
+            onClick={(e) => {
+              const btn = hitTestButton(e);
+              if (btn) handleButtonActivate(btn);
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              const btn = hitTestButton(e);
+              if (btn) handleButtonActivate(btn);
+              else goBack();
+            }}
+            style={{
+              maxWidth: '100%',
+              maxHeight: '520px',
+              width: 'auto',
+              height: 'auto',
+              imageRendering: 'pixelated',
+              cursor: hoveredBtn ? 'pointer' : 'default',
+            }}
+            className="rounded shadow-2xl"
+          />
+          {lowAlphaDetected && (
+            <div className="pointer-events-none absolute right-3 top-3 rounded bg-black/60 px-2 py-0.5 text-[10px] text-amber-300">
+              已自动提亮低 Alpha 贴图
+            </div>
+          )}
+        </div>
+
+        {/* Status / Interaction Hint Bar */}
+        <div className="flex w-full items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs text-slate-300">
+          <div className="flex items-center gap-2">
+            <MousePointerClick className="h-3.5 w-3.5 text-emerald-400" />
+            {hoveredBtn ? (
+              <span>
+                当前指向：<span className="font-mono text-amber-300">{hoveredBtn.id}</span>
+                {hoveredBtn.target_panel && (
+                  <span className="ml-2 text-emerald-300">→ 点击进入 [{hoveredBtn.target_panel}]</span>
+                )}
+              </span>
+            ) : (
+              <span className="text-slate-400">将鼠标移到菜单按键上，左键/右键点击进入对应子菜单；右键空白处返回</span>
+            )}
+          </div>
+          <span className="font-mono text-[11px] text-slate-500">
+            {panel.width}×{panel.height}
+          </span>
+        </div>
+      </div>
+
+      {/* Right sidebar: quick jump buttons & referenced textures */}
+      <div className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900/50 p-3">
+        <div>
+          <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-200">
+            <Layers className="h-3.5 w-3.5 text-amber-400" />
+            当前面板引用的贴图
+          </div>
+          <div className="space-y-1.5">
+            {referencedTexs.map(({ label, ref }) => (
+              <button
+                key={ref.id}
+                onClick={() => onJumpToTexture(ref.id)}
+                className="flex w-full items-center justify-between rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-2 text-left text-xs hover:border-amber-500/50 hover:bg-slate-800/80"
+              >
+                <div className="min-w-0 pr-2">
+                  <div className="font-medium text-slate-200">{label}</div>
+                  <div className="truncate font-mono text-[10px] text-slate-400">
+                    {ref.pack_rel_path || ref.path}
+                  </div>
+                </div>
+                <ExternalLink className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {navButtons.length > 0 && (
+          <div>
+            <div className="mb-1.5 text-xs font-medium text-slate-300">可跳转的子菜单按键</div>
+            <div className="flex flex-wrap gap-1.5">
+              {navButtons.map((b) => (
+                <button
+                  key={b.id}
+                  onClick={() => handleButtonActivate(b)}
+                  className="rounded border border-slate-700 bg-slate-800/70 px-2 py-1 text-[11px] text-emerald-300 hover:border-emerald-500/60 hover:bg-slate-800"
+                >
+                  {b.id} → {b.target_panel}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

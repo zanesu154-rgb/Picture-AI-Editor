@@ -9,6 +9,8 @@ interface Props {
   height?: number;
   autoRotateDefault?: boolean;
   embedded?: boolean;
+  onLeftClick?: () => void;
+  onRightClick?: () => void;
 }
 
 const DEG2RAD = Math.PI / 180;
@@ -122,6 +124,8 @@ export function BedrockModel3D({
   height = 460,
   autoRotateDefault = true,
   embedded = false,
+  onLeftClick,
+  onRightClick,
 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [autoRotate, setAutoRotate] = useState(autoRotateDefault);
@@ -131,7 +135,8 @@ export function BedrockModel3D({
   const [isolatedBone, setIsolatedBone] = useState<string>('__all__');
   const autoRotateRef = useRef(autoRotateDefault);
   const orbitRef = useRef({ yaw: 0.35, pitch: 0.22, dist: 38 });
-  const dragRef = useRef<{ x: number; y: number } | null>(null);
+  const lastGeoIdRef = useRef<string>('');
+  const dragRef = useRef<{ x: number; y: number; startX: number; startY: number; button: number } | null>(null);
 
   const visibleBoneNames = geometry.bones.filter((b) => b.cubes.length > 0).map((b) => b.name);
 
@@ -163,68 +168,88 @@ export function BedrockModel3D({
     dir1.position.set(20, 40, 30);
     scene.add(dir1);
 
-    // Load texture via Image + offscreen canvas so we can auto-compensate low-alpha UI textures (e.g. eb_panel_menu)
-    const canvasTex = new THREE.CanvasTexture(document.createElement('canvas'));
-    canvasTex.magFilter = THREE.NearestFilter;
-    canvasTex.minFilter = THREE.NearestFilter;
-    canvasTex.generateMipmaps = false;
-    canvasTex.colorSpace = THREE.SRGBColorSpace;
-
-    let disposed = false;
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      if (disposed) return;
-      const c = document.createElement('canvas');
-      c.width = img.naturalWidth || 1;
-      c.height = img.naturalHeight || 1;
-      const ctx = c.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return;
-      ctx.drawImage(img, 0, 0);
-
-      const idata = ctx.getImageData(0, 0, c.width, c.height);
-      const d = idata.data;
-      let nonZeroCount = 0;
-      let alphaSum = 0;
-      for (let i = 3; i < d.length; i += 4) {
-        if (d[i] > 2) {
-          nonZeroCount++;
-          alphaSum += d[i];
-        }
-      }
-      const avgAlpha = nonZeroCount > 0 ? alphaSum / nonZeroCount : 255;
-      const isLowAlpha = avgAlpha < 135;
-      setDetectedLowAlpha(isLowAlpha);
-
-      // Apply auto or manual alpha/exposure boost so low-alpha UI panels render crisp and bright
-      const effectiveBoost = alphaBoost > 0 ? alphaBoost : isLowAlpha ? Math.min(8, 255 / Math.max(16, avgAlpha)) : 1;
-      if (effectiveBoost > 1.05) {
-        for (let i = 0; i < d.length; i += 4) {
-          if (d[i + 3] > 2) {
-            d[i + 3] = Math.min(255, Math.round(d[i + 3] * effectiveBoost));
-          }
-        }
-        ctx.putImageData(idata, 0, 0);
-      }
-
-      canvasTex.image = c;
-      canvasTex.needsUpdate = true;
-    };
-    img.src = textureUrl;
-
     const material = unlitEmissive
       ? new THREE.MeshBasicMaterial({
-          map: canvasTex,
           transparent: true,
           alphaTest: 0.01,
           side: THREE.DoubleSide,
         })
       : new THREE.MeshLambertMaterial({
-          map: canvasTex,
           transparent: true,
           alphaTest: 0.01,
           side: THREE.DoubleSide,
         });
+
+    // Load texture via Image + offscreen canvas so we can auto-compensate low-alpha UI textures (e.g. eb_panel_menu).
+    // IMPORTANT: create THREE.CanvasTexture *after* img.onload with final dimensions so WebGL2 texStorage2D matches.
+    let disposed = false;
+    let activeTex: THREE.Texture | null = null;
+    const applyTex = (tex: THREE.Texture) => {
+      if (disposed) {
+        tex.dispose();
+        return;
+      }
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.NearestFilter;
+      tex.generateMipmaps = false;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.needsUpdate = true;
+      if (activeTex) activeTex.dispose();
+      activeTex = tex;
+      material.map = tex;
+      material.needsUpdate = true;
+    };
+
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (disposed) return;
+      try {
+        const c = document.createElement('canvas');
+        c.width = img.naturalWidth || 1;
+        c.height = img.naturalHeight || 1;
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0);
+
+        const idata = ctx.getImageData(0, 0, c.width, c.height);
+        const d = idata.data;
+        let nonZeroCount = 0;
+        let alphaSum = 0;
+        for (let i = 3; i < d.length; i += 4) {
+          if (d[i] > 2) {
+            nonZeroCount++;
+            alphaSum += d[i];
+          }
+        }
+        const avgAlpha = nonZeroCount > 0 ? alphaSum / nonZeroCount : 255;
+        const isLowAlpha = avgAlpha < 135;
+        setDetectedLowAlpha(isLowAlpha);
+
+        const effectiveBoost =
+          alphaBoost > 0 ? alphaBoost : isLowAlpha ? Math.min(8, 255 / Math.max(16, avgAlpha)) : 1;
+        if (effectiveBoost > 1.05) {
+          for (let i = 0; i < d.length; i += 4) {
+            if (d[i + 3] > 2) {
+              d[i + 3] = Math.min(255, Math.round(d[i + 3] * effectiveBoost));
+            }
+          }
+          ctx.putImageData(idata, 0, 0);
+        }
+
+        applyTex(new THREE.CanvasTexture(c));
+      } catch {
+        // Fallback to direct TextureLoader if canvas getImageData is blocked
+        const loader = new THREE.TextureLoader();
+        applyTex(loader.load(textureUrl));
+      }
+    };
+    img.onerror = () => {
+      if (disposed) return;
+      const loader = new THREE.TextureLoader();
+      applyTex(loader.load(textureUrl));
+    };
+    img.src = textureUrl;
 
     const rootGroup = new THREE.Group();
     const boneGroups = new Map<string, { group: THREE.Group; pivot: [number, number, number] }>();
@@ -272,7 +297,10 @@ export function BedrockModel3D({
     scene.add(rootGroup);
 
     const maxDim = Math.max(size.x, size.y, size.z, 8);
-    orbitRef.current = { yaw: 0.35, pitch: 0.22, dist: maxDim * 2.0 };
+    if (lastGeoIdRef.current !== geometry.identifier) {
+      lastGeoIdRef.current = geometry.identifier;
+      orbitRef.current = { yaw: 0.35, pitch: 0.22, dist: maxDim * 2.0 };
+    }
 
     let raf = 0;
     const animate = () => {
@@ -306,7 +334,7 @@ export function BedrockModel3D({
       disposed = true;
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', onResize);
-      canvasTex.dispose();
+      if (activeTex) activeTex.dispose();
       material.dispose();
       renderer.dispose();
     };
@@ -322,15 +350,19 @@ export function BedrockModel3D({
     >
       <div
         ref={hostRef}
+        onContextMenu={(e) => {
+          if (onRightClick) e.preventDefault();
+        }}
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
-          dragRef.current = { x: e.clientX, y: e.clientY };
+          dragRef.current = { x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, button: e.button };
         }}
         onPointerMove={(e) => {
-          if (!dragRef.current) return;
+          if (!dragRef.current || dragRef.current.button !== 0) return;
           const dx = e.clientX - dragRef.current.x;
           const dy = e.clientY - dragRef.current.y;
-          dragRef.current = { x: e.clientX, y: e.clientY };
+          dragRef.current.x = e.clientX;
+          dragRef.current.y = e.clientY;
           orbitRef.current.yaw -= dx * 0.01;
           orbitRef.current.pitch = Math.max(-1.4, Math.min(1.4, orbitRef.current.pitch + dy * 0.01));
         }}
@@ -338,7 +370,15 @@ export function BedrockModel3D({
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
           }
+          const d = dragRef.current;
           dragRef.current = null;
+          if (d) {
+            const moved = Math.hypot(e.clientX - d.startX, e.clientY - d.startY);
+            if (moved < 5) {
+              if (d.button === 0 && onLeftClick) onLeftClick();
+              else if (d.button === 2 && onRightClick) onRightClick();
+            }
+          }
         }}
         onWheel={(e) => {
           if (embedded) return;
@@ -354,7 +394,8 @@ export function BedrockModel3D({
         <>
           <div className="pointer-events-none absolute left-3 top-3 rounded bg-black/55 px-2.5 py-1 text-[11px] text-slate-300 backdrop-blur-xs">
             {geometry.identifier} · 拖拽旋转 · 滚轮缩放
-            {detectedLowAlpha && <span className="ml-1.5 text-amber-300">（已自动提亮低 Alpha 贴图）</span>}
+            {onLeftClick && onRightClick && <span className="ml-1.5 text-emerald-300">· 左键上一页 / 右键下一页</span>}
+            {detectedLowAlpha && <span className="ml-1.5 text-amber-300">（已自动提亮低 Alpha）</span>}
           </div>
 
           <div className="absolute right-3 top-3 flex flex-wrap items-center gap-1.5">

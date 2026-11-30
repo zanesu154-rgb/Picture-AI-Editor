@@ -7,6 +7,7 @@ Supports BOTH major Bedrock guidebook architectures:
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -171,10 +172,55 @@ def _parse_geo_hierarchy(geo_data: dict[str, Any]) -> tuple[dict[str, dict[str, 
     return out_2d, out_3d
 
 
+def _find_floating_panel_data(root_dir: Path) -> dict[str, Any] | None:
+    """Detect script-driven floating panel menu definitions (e.g. QingSongJianZao EntityPanelData.js)."""
+    for p in root_dir.rglob("*.js"):
+        rel = p.relative_to(root_dir).as_posix().lower()
+        if "/scripts/" not in f"/{rel}" and not rel.startswith("scripts/"):
+            continue
+        try:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "export const PANELS" not in txt:
+            continue
+        m = re.search(r"export\s+const\s+PANELS\s*=\s*(\{[\s\S]*?\n\});", txt)
+        if not m:
+            continue
+        try:
+            data = json.loads(m.group(1))
+        except Exception:
+            continue
+        if isinstance(data, dict) and len(data) >= 2:
+            return data
+    return None
+
+
 def _find_candidate_guidebooks(root_dir: Path) -> list[dict[str, Any]]:
-    """Find ALL interactive guidebooks (both multi-controller attachables and 3D entity/attachable flipbooks)."""
+    """Find ALL interactive guidebooks (UI-layer attachables, floating panel menus, and 3D flipbooks)."""
     found: list[tuple[int, dict[str, Any]]] = []
     seen_ids: set[str] = set()
+
+    # Type C: Script-driven interactive floating panel menus (e.g., QingSongJianZao eb:panel_menu)
+    panels_def = _find_floating_panel_data(root_dir)
+    if panels_def:
+        home_key = "menu" if "menu" in panels_def else next(iter(panels_def.keys()))
+        home_def = panels_def[home_key]
+        home_id = str(home_def.get("id") or f"panel_{home_key}")
+        for pdef in panels_def.values():
+            if isinstance(pdef, dict) and pdef.get("id"):
+                seen_ids.add(str(pdef["id"]))
+        found.append(
+            (
+                250 + len(panels_def),
+                {
+                    "mode": "floating_panel",
+                    "desc": {"identifier": home_id, "textures": {}},
+                    "panels_def": panels_def,
+                    "home_panel": home_key,
+                },
+            )
+        )
 
     for p in sorted(root_dir.rglob("*.json")):
         rel = p.relative_to(root_dir).as_posix().lower()
@@ -462,12 +508,253 @@ def _extract_flipbook_bundle(
     }
 
 
+def _cube_north_uv(cube: dict[str, Any]) -> list[float] | None:
+    uv = cube.get("uv")
+    if isinstance(uv, dict):
+        face = uv.get("north") or uv.get("south")
+        if isinstance(face, dict):
+            u0 = face.get("uv")
+            us = face.get("uv_size")
+            if isinstance(u0, list) and len(u0) == 2 and isinstance(us, list) and len(us) == 2:
+                return [float(u0[0]), float(u0[1]), float(us[0]), float(us[1])]
+    return None
+
+
+def _resolve_panel_button_target(panel_key: str, btn_id: str, all_panel_keys: set[str], home_panel: str) -> str | None:
+    """Infer target sub-panel for a floating panel button ID (matching FloatingPanels.js)."""
+    if btn_id in all_panel_keys:
+        return btn_id
+    if btn_id == "back":
+        if panel_key.endswith("_config") and "modifiers" in all_panel_keys:
+            return "modifiers"
+        return home_panel
+    if btn_id == "close":
+        return home_panel if panel_key != home_panel else None
+    if btn_id.startswith("tool:"):
+        arg = btn_id.split(":", 1)[1]
+        if arg in all_panel_keys:
+            return arg
+        if arg == "settings":
+            for cand in ("settings_building", "settings_setup", "settings_preview", "settings_controls"):
+                if cand in all_panel_keys:
+                    return cand
+    if btn_id.startswith("tab:"):
+        arg = btn_id.split(":", 1)[1]
+        if f"settings_{arg}" in all_panel_keys:
+            return f"settings_{arg}"
+    if btn_id == "help:guided" and "lessons" in all_panel_keys:
+        return "lessons"
+    if btn_id == "help:setup" and "setup" in all_panel_keys:
+        return "setup"
+    if btn_id == "mirror:config" and "mirror_config" in all_panel_keys:
+        return "mirror_config"
+    if btn_id == "array:config" and "array_config" in all_panel_keys:
+        return "array_config"
+    if btn_id == "radial:config" and "radial_config" in all_panel_keys:
+        return "radial_config"
+    return None
+
+
+def _extract_floating_panel_bundle(
+    root_dir: Path,
+    panels_def: dict[str, Any],
+    home_panel: str,
+    tex_lookup: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Build a complete interactive floating-panel menu bundle with all sub-panels, hitboxes, UVs, and transitions."""
+    # Index client entities, geometries, and render controllers once
+    entity_descs: dict[str, dict[str, Any]] = {}
+    geo_defs: dict[str, dict[str, Any]] = {}
+    rc_defs: dict[str, dict[str, Any]] = {}
+
+    for p in root_dir.rglob("*.json"):
+        rel = p.relative_to(root_dir).as_posix().lower()
+        if "/models/" in f"/{rel}" or rel.startswith("models/"):
+            res = parse_jsonc(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(res.data, dict) and isinstance(res.data.get("minecraft:geometry"), list):
+                for g in res.data["minecraft:geometry"]:
+                    if isinstance(g, dict):
+                        gid = str((g.get("description") or {}).get("identifier") or "")
+                        if gid:
+                            geo_defs[gid] = g
+        elif "/render_controllers/" in f"/{rel}" or rel.startswith("render_controllers/"):
+            res = parse_jsonc(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(res.data, dict) and isinstance(res.data.get("render_controllers"), dict):
+                rc_defs.update(res.data["render_controllers"])
+        elif "/entity/" in f"/{rel}" or rel.startswith("entity/"):
+            res = parse_jsonc(p.read_text(encoding="utf-8", errors="replace"))
+            ce = (res.data or {}).get("minecraft:client_entity") if isinstance(res.data, dict) else None
+            desc = ce.get("description") if isinstance(ce, dict) else None
+            if isinstance(desc, dict) and desc.get("identifier"):
+                entity_descs[str(desc["identifier"])] = desc
+
+    all_panel_keys = set(panels_def.keys())
+    locales_found: set[str] = set()
+    panels_out: dict[str, dict[str, Any]] = {}
+
+    for panel_key, pdef in panels_def.items():
+        if not isinstance(pdef, dict):
+            continue
+        ent_id = str(pdef.get("id") or "")
+        desc = entity_descs.get(ent_id) or {}
+        texs = desc.get("textures") or {}
+        geos = desc.get("geometry") or {}
+
+        base_tex = _resolve_tex_entry(str(texs.get("default") or ""), tex_lookup) if isinstance(texs, dict) else None
+        lang_texs: dict[str, dict[str, Any]] = {}
+        if isinstance(texs, dict):
+            for tk, tv in texs.items():
+                if tk == "default" or not isinstance(tv, str):
+                    continue
+                found = _resolve_tex_entry(tv, tex_lookup)
+                if found:
+                    lang_texs[tk] = found
+                    locales_found.add(tk)
+
+        # Find text-pass bones from *.text render controller
+        text_bones: set[str] = set()
+        for rc_entry in desc.get("render_controllers") or []:
+            rc_id = rc_entry if isinstance(rc_entry, str) else (next(iter(rc_entry.keys())) if isinstance(rc_entry, dict) and rc_entry else "")
+            if rc_id.endswith(".text") and rc_id in rc_defs:
+                for pv in rc_defs[rc_id].get("part_visibility") or []:
+                    if isinstance(pv, dict):
+                        for bn, val in pv.items():
+                            if val is True and bn != "*":
+                                text_bones.add(bn)
+
+        width = int(pdef.get("width") or 456)
+        height = int(pdef.get("height") or 352)
+        geo_id = str(geos.get("default") or "") if isinstance(geos, dict) else ""
+        gobj = geo_defs.get(geo_id) or {}
+        gdesc = gobj.get("description") or {}
+        tex_w = int(gdesc.get("texture_width") or 1024)
+        tex_h = int(gdesc.get("texture_height") or 1024)
+        bones_by_name = {b.get("name"): b for b in (gobj.get("bones") or []) if isinstance(b, dict) and b.get("name")}
+
+        board_uv: list[float] | None = None
+        bx = by = 0.0
+        bw = bh = 1.0
+        board_bone = bones_by_name.get("board")
+        if board_bone and board_bone.get("cubes"):
+            bc = board_bone["cubes"][0]
+            board_uv = _cube_north_uv(bc)
+            bo = bc.get("origin") or [0, 0, 0]
+            bs = bc.get("size") or [1, 1, 0]
+            bx, by = float(bo[0]), float(bo[1])
+            bw, bh = max(0.001, float(bs[0])), max(0.001, float(bs[1]))
+
+        rects = pdef.get("rects") or []
+        buttons_out: list[dict[str, Any]] = []
+        for idx, r in enumerate(rects):
+            if not isinstance(r, dict):
+                continue
+            bid = str(r.get("id") or f"btn_{idx+1}")
+            t_prefix = f"tile_{idx + 1}"
+
+            def _tile_uv(suffix: str) -> list[float] | None:
+                b = bones_by_name.get(f"{t_prefix}{suffix}")
+                if b and b.get("cubes"):
+                    return _cube_north_uv(b["cubes"][0])
+                return None
+
+            buttons_out.append(
+                {
+                    "id": bid,
+                    "x": float(r.get("x", 0)),
+                    "y": float(r.get("y", 0)),
+                    "w": float(r.get("w", 20)),
+                    "h": float(r.get("h", 20)),
+                    "target_panel": _resolve_panel_button_target(panel_key, bid, all_panel_keys, home_panel),
+                    "uv_normal": _tile_uv(""),
+                    "uv_hover": _tile_uv("_hover"),
+                    "uv_on": _tile_uv("_on"),
+                    "uv_content": _tile_uv("_content_0"),
+                    # Hide 'more' button by default since full mode shows all modes + 'fewer'
+                    "hidden_default": bid in ("more", "tip:off", "tip:dismiss"),
+                }
+            )
+
+        # Extract static on-board decor sprites (skip floating tooltips outside board bounds & overlapping state-switched copies)
+        banners_set = set(pdef.get("banners") or [])
+        seen_decor_pos: set[tuple[int, int, int, int]] = set()
+        decors_out: list[dict[str, Any]] = []
+        for bname, bobj in bones_by_name.items():
+            if not bname.startswith("decor_"):
+                continue
+            try:
+                d_idx = int(bname.split("_", 1)[1])
+            except ValueError:
+                continue
+            if d_idx in banners_set:
+                continue
+            cubes = bobj.get("cubes") or []
+            if not cubes:
+                continue
+            c0 = cubes[0]
+            uv4 = _cube_north_uv(c0)
+            if not uv4:
+                continue
+            co = c0.get("origin") or [0, 0, 0]
+            cs = c0.get("size") or [0, 0, 0]
+            px = (float(co[0]) - bx) / bw * width
+            py = (by + bh - (float(co[1]) + float(cs[1]))) / bh * height
+            pw = float(cs[0]) / bw * width
+            ph = float(cs[1]) / bh * height
+            # Keep only elements that lie inside the panel board (skip above-board floating tooltips)
+            if py < -2 or py + ph > height + 4 or px < -2 or px + pw > width + 4:
+                continue
+            pos_key = (round(px), round(py), round(pw), round(ph))
+            if pos_key in seen_decor_pos:
+                continue
+            seen_decor_pos.add(pos_key)
+            decors_out.append(
+                {
+                    "name": bname,
+                    "x": round(px, 2),
+                    "y": round(py, 2),
+                    "w": round(pw, 2),
+                    "h": round(ph, 2),
+                    "uv": uv4,
+                    "is_text_pass": bname in text_bones,
+                }
+            )
+
+        panels_out[panel_key] = {
+            "key": panel_key,
+            "id": ent_id,
+            "width": width,
+            "height": height,
+            "tex_w": tex_w,
+            "tex_h": tex_h,
+            "board_uv": board_uv,
+            "base_texture": base_tex,
+            "lang_textures": lang_texs,
+            "buttons": buttons_out,
+            "decors": decors_out,
+        }
+
+    locales_sorted = sorted(locales_found)
+    default_locale = (
+        "en" if "en" in locales_found
+        else ("zh" if "zh" in locales_found else (locales_sorted[0] if locales_sorted else "default"))
+    )
+
+    return {
+        "mode": "floating_panel",
+        "identifier": str((panels_def.get(home_panel) or {}).get("id") or f"panel_{home_panel}"),
+        "home_panel": home_panel,
+        "locales": locales_sorted,
+        "default_locale": default_locale,
+        "panels": panels_out,
+    }
+
+
 def extract_interactive_guidebook(
     root_dir: Path,
     tex_lookup: dict[str, dict[str, Any]],
     identifier: str | None = None,
 ) -> dict[str, Any] | None:
-    """Find and bundle an interactive guidebook (either `ui_layers` or `flipbook_3d`)."""
+    """Find and bundle an interactive guidebook (`ui_layers`, `floating_panel`, or `flipbook_3d`)."""
     candidates = _find_candidate_guidebooks(root_dir)
     if not candidates:
         return None
@@ -480,6 +767,8 @@ def extract_interactive_guidebook(
     if picked is None:
         picked = candidates[0]
 
+    if picked["mode"] == "floating_panel":
+        return _extract_floating_panel_bundle(root_dir, picked["panels_def"], picked["home_panel"], tex_lookup)
     if picked["mode"] == "flipbook_3d":
         return _extract_flipbook_bundle(root_dir, picked["desc"], tex_lookup)
 
