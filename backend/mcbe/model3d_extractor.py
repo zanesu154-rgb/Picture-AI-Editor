@@ -171,7 +171,10 @@ def find_3d_model_for_texture(
     if not matched_geo_id:
         return None
 
-    for p in root_dir.rglob("*.geo.json"):
+    for p in root_dir.rglob("*.json"):
+        rel = p.relative_to(root_dir).as_posix().lower()
+        if not (rel.endswith(".geo.json") or "/models/" in f"/{rel}" or rel.startswith("models/")):
+            continue
         txt = p.read_text(encoding="utf-8", errors="replace")
         if matched_geo_id not in txt:
             continue

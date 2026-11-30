@@ -126,13 +126,26 @@ export interface TextureVersion {
   created_at: number;
 }
 
+export interface FlipbookPage {
+  key: string;
+  label: string;
+  texture_id: string;
+  pack_rel_path: string;
+  width: number;
+  height: number;
+  active_version_id: string | null;
+  locale: string;
+}
+
 export interface InteractiveGuidebookBundle {
+  mode: 'ui_layers' | 'flipbook_3d';
   identifier: string;
-  textures: Record<
+  // ui_layers fields
+  textures?: Record<
     string,
     { id: string; pack_rel_path: string; width: number; height: number; active_version_id: string | null }
   >;
-  render_controllers: {
+  render_controllers?: {
     id: string;
     condition: string;
     geometry: string;
@@ -141,8 +154,8 @@ export interface InteractiveGuidebookBundle {
     geo_arrays: Record<string, string[]>;
     part_visibility: Record<string, unknown>[];
   }[];
-  bone_animations: Record<string, { scale?: unknown; position?: unknown }>;
-  geometries: Record<
+  bone_animations?: Record<string, { scale?: unknown; position?: unknown }>;
+  geometries?: Record<
     string,
     {
       tw: number;
@@ -175,11 +188,16 @@ export interface InteractiveGuidebookBundle {
     }
   >;
   geometries_3d?: Record<string, BedrockGeo3D>;
-  nav: {
+  nav?: {
     page_count: number;
     category_counts: Record<string, number>;
     entry_counts: Record<string, number>;
   };
+  // flipbook_3d fields
+  geometry_3d?: BedrockGeo3D | null;
+  pages?: FlipbookPage[];
+  locales?: string[];
+  default_locale?: string;
 }
 
 export interface BedrockGeo3D {

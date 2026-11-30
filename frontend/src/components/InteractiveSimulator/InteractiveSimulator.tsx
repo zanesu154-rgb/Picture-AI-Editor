@@ -4,9 +4,12 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  BookOpen,
+  Box,
   CornerDownLeft,
   ExternalLink,
   Gamepad2,
+  Image as ImageIcon,
   Loader2,
   Undo2,
   X,
@@ -31,12 +34,20 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  // Live in-game guidebook navigation state (mirrors Bedrock Molang variables!)
+  // Shared toggle
+  const [useLocalized, setUseLocalized] = useState(true);
+
+  // Mode A (ui_layers) state
   const [pageIdx, setPageIdx] = useState(1);
   const [categoryIdx, setCategoryIdx] = useState(0);
   const [entryIdx, setEntryIdx] = useState(0);
-  const [focusState, setFocusState] = useState(2); // 0=顶部标签, 1=左侧分类, 2=条目列表
-  const [useLocalized, setUseLocalized] = useState(true);
+  const [focusState, setFocusState] = useState(2);
+  const [lifeTime, setLifeTime] = useState(0);
+
+  // Mode B (flipbook_3d) state
+  const [flipLocale, setFlipLocale] = useState('default');
+  const [flipPageIdx, setFlipPageIdx] = useState(0);
+  const [flipView, setFlipView] = useState<'3d' | '2d'>('3d');
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
@@ -52,45 +63,71 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
       .getInteractiveGuidebook(projectId, identifier)
       .then((res) => {
         if (!res.supported || !res.bundle) {
-          setError('当前附加包未检测到可交互的 attachable 图鉴模型。');
+          setError('当前附加包未检测到可交互的图鉴模型。');
           setBundle(null);
         } else {
           setBundle(res.bundle);
-          setPageIdx(res.bundle.nav.page_count > 1 ? 1 : 0);
-          setCategoryIdx(0);
-          setEntryIdx(0);
-          setFocusState(2);
+          if (res.bundle.mode === 'flipbook_3d') {
+            setFlipLocale(res.bundle.default_locale || 'default');
+            setFlipPageIdx(0);
+            setFlipView(res.bundle.geometry_3d ? '3d' : '2d');
+          } else {
+            const pc = res.bundle.nav?.page_count || 1;
+            setPageIdx(pc > 1 ? 1 : 0);
+            setCategoryIdx(0);
+            setEntryIdx(0);
+            setFocusState(2);
+          }
         }
       })
       .catch((e) => setError((e as Error).message))
       .finally(() => setLoading(false));
   }, [open, projectId, identifier]);
 
-  const pageCount = bundle?.nav.page_count || 1;
-  const catCount = bundle?.nav.category_counts[String(pageIdx)] ?? 0;
-  const entryCount = bundle?.nav.entry_counts[`${pageIdx}:${categoryIdx}`] ?? 0;
+  // --- Flipbook 3D derived pages ---
+  const flipPages = useMemo(() => {
+    if (!bundle || bundle.mode !== 'flipbook_3d' || !bundle.pages) return [];
+    const byLoc = bundle.pages.filter((p) => p.locale === flipLocale);
+    return byLoc.length > 0 ? byLoc : bundle.pages;
+  }, [bundle, flipLocale]);
 
-  // Clamp indices and focusState when switching page/category
   useEffect(() => {
+    if (flipPageIdx >= flipPages.length) setFlipPageIdx(0);
+  }, [flipPages.length, flipPageIdx]);
+
+  const currentFlipPage = flipPages[flipPageIdx] || null;
+
+  // --- Mode A (ui_layers) derived nav ---
+  const pageCount = bundle?.nav?.page_count || 1;
+  const catCount = bundle?.nav?.category_counts[String(pageIdx)] ?? 0;
+  const entryCount = bundle?.nav?.entry_counts[`${pageIdx}:${categoryIdx}`] ?? 0;
+
+  useEffect(() => {
+    if (bundle?.mode !== 'ui_layers') return;
     if (catCount === 0) {
       setCategoryIdx(0);
       if (focusState > 0) setFocusState(0);
     } else if (categoryIdx >= catCount) {
       setCategoryIdx(0);
     }
-  }, [pageIdx, catCount, categoryIdx, focusState]);
+  }, [bundle?.mode, pageIdx, catCount, categoryIdx, focusState]);
 
   useEffect(() => {
+    if (bundle?.mode !== 'ui_layers') return;
     if (entryCount === 0) {
       setEntryIdx(0);
       if (focusState === 2) setFocusState(catCount > 0 ? 1 : 0);
     } else if (entryIdx >= entryCount) {
       setEntryIdx(0);
     }
-  }, [pageIdx, categoryIdx, entryCount, entryIdx, focusState, catCount]);
+  }, [bundle?.mode, pageIdx, categoryIdx, entryCount, entryIdx, focusState, catCount]);
 
-  // In-game directional & action handlers (WASD / Arrows / Enter / Back)
+  // Mode A directional controls
   const moveLeft = useCallback(() => {
+    if (bundle?.mode === 'flipbook_3d') {
+      setFlipPageIdx((i) => Math.max(0, i - 1));
+      return;
+    }
     if (focusState === 0) {
       setPageIdx((p) => (p - 1 + pageCount) % pageCount);
       setCategoryIdx(0);
@@ -98,9 +135,13 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     } else {
       setFocusState((f) => Math.max(0, f - 1));
     }
-  }, [focusState, pageCount]);
+  }, [bundle?.mode, focusState, pageCount]);
 
   const moveRight = useCallback(() => {
+    if (bundle?.mode === 'flipbook_3d') {
+      setFlipPageIdx((i) => Math.min(Math.max(0, flipPages.length - 1), i + 1));
+      return;
+    }
     if (focusState === 0) {
       setPageIdx((p) => (p + 1) % pageCount);
       setCategoryIdx(0);
@@ -108,12 +149,11 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     } else if (focusState === 1 && entryCount > 0) {
       setFocusState(2);
     }
-  }, [focusState, pageCount, entryCount]);
+  }, [bundle?.mode, flipPages.length, focusState, pageCount, entryCount]);
 
   const moveUp = useCallback(() => {
     if (focusState === 1) {
       if (categoryIdx <= 0) {
-        // Reaching top of category list moves focus back up to top tab bar (matches in-game behavior)
         setFocusState(0);
       } else {
         setCategoryIdx((c) => c - 1);
@@ -144,7 +184,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     setFocusState((f) => Math.max(0, f - 1));
   }, []);
 
-  // Keyboard listener matching Minecraft controls (WASD / Arrows / Space / Enter)
+  // Keyboard listener
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -167,11 +207,9 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     return () => window.removeEventListener('keydown', onKey);
   }, [open, moveLeft, moveRight, moveUp, moveDown, actionEnter, actionBack, onClose]);
 
-  const [lifeTime, setLifeTime] = useState(0);
-
-  // Animate q.life_time (~20fps) for scrolling background pattern
+  // Animate q.life_time for Mode A scrolling background
   useEffect(() => {
-    if (!open || !bundle) return;
+    if (!open || !bundle || bundle.mode !== 'ui_layers') return;
     let raf = 0;
     let last = 0;
     const start = performance.now();
@@ -209,7 +247,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
 
   const loadTextureImage = useCallback(
     (texKey: string): { img: HTMLImageElement | null; meta: { id: string; path: string; localized: boolean } | null } => {
-      if (!bundle) return { img: null, meta: null };
+      if (!bundle?.textures) return { img: null, meta: null };
       const tInfo = bundle.textures[texKey];
       if (!tInfo) return { img: null, meta: null };
       const isLoc = Boolean(useLocalized && tInfo.active_version_id);
@@ -236,10 +274,10 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     [bundle, projectId, useLocalized]
   );
 
-  // Real-time composite renderer evaluating render_controllers + part_visibility + bone animations
+  // Mode A 2D composite canvas renderer
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !bundle) return;
+    if (!canvas || !bundle || bundle.mode !== 'ui_layers' || !bundle.render_controllers || !bundle.geometries) return;
     const W = 960;
     const H = 540;
     canvas.width = W;
@@ -248,7 +286,6 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     if (!ctx) return;
     ctx.imageSmoothingEnabled = false;
 
-    // 1. In-game purple guidebook backdrop
     const grad = ctx.createLinearGradient(0, 0, 0, H);
     grad.addColorStop(0, '#3a1650');
     grad.addColorStop(1, '#29103b');
@@ -258,8 +295,8 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     const scale = 16;
     const cx = W / 2;
     const cy = H / 2;
-
     const usedTexMap = new Map<string, { id: string; path: string; localized: boolean }>();
+    const boneAnims = bundle.bone_animations || {};
 
     const resolveGeoExpr = (expr: string, arrays: Record<string, string[]>): string => {
       const m = ARRAY_ACCESS_RE.exec(expr.trim());
@@ -269,7 +306,6 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
         const idx = Math.max(0, Math.min(arr.length - 1, Math.floor(evalMolang(m[2], vars))));
         return arr[idx] || '';
       }
-      // Single geometry expressions are already resolved full `geometry.*` identifiers from backend
       return expr.trim();
     };
 
@@ -287,9 +323,6 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
       return expr.trim();
     };
 
-    // Helper: compute accumulated bone transform (offsetX, offsetY, visible, scale) via parent chain.
-    // Note: in Bedrock render_controllers, `part_visibility` applies to the bone's own geometry only
-    // (it does NOT hide child bones that match e.g. `*_idx*`), whereas animation `scale: 0` propagates to children.
     const evalBoneTransform = (
       geoBones: Record<string, { parent: string | null; px: number; py: number; rz: number }>,
       boneName: string,
@@ -307,7 +340,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
       const visited = new Set<string>();
       while (cur && !visited.has(cur)) {
         visited.add(cur);
-        const anim = bundle.bone_animations[cur];
+        const anim = boneAnims[cur];
         if (anim) {
           if (anim.scale !== undefined) {
             const sVal = Array.isArray(anim.scale)
@@ -358,7 +391,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
       if (!evalMolang(rc.condition, vars)) return;
 
       const geoId = resolveGeoExpr(rc.geometry, rc.geo_arrays);
-      const geo = bundle.geometries[geoId];
+      const geo = bundle.geometries?.[geoId];
       if (!geo) return;
 
       const texExpr = rc.textures[0] || '';
@@ -403,7 +436,6 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
       }
     });
 
-    // Painter's algorithm: pure Z-depth back-to-front (background_scrolling +0.575 -> walls +0.075 -> entries 0 -> list_fade -0.3 -> contents -0.5..-1.075)
     quads.sort((a, b) => b.oz - a.oz || a.layer - b.layer);
     for (const q of quads) {
       const x = cx + q.ox * scale;
@@ -439,9 +471,11 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     setActiveTexIds(Array.from(usedTexMap.values()));
   }, [bundle, vars, imgTick, loadTextureImage]);
 
-  // Detect any active 3D skeletal model (e.g., rotating mob entity in the center showcase window)
+  // Mode A active 3D mob overlay
   const active3d = useMemo<{ geo: BedrockGeo3D; texUrl: string } | null>(() => {
-    if (!bundle || !bundle.geometries_3d) return null;
+    if (!bundle || bundle.mode !== 'ui_layers' || !bundle.geometries_3d || !bundle.render_controllers || !bundle.textures) {
+      return null;
+    }
     const baseVars: MolangVars = {
       'v.show_guidebook': 1,
       'v.show_item': 0,
@@ -482,19 +516,31 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
 
   if (!open) return null;
 
+  const curFlipTexUrl = currentFlipPage
+    ? useLocalized && currentFlipPage.active_version_id
+      ? api.versionImageUrl(projectId, currentFlipPage.texture_id, currentFlipPage.active_version_id)
+      : api.originalImageUrl(projectId, currentFlipPage.texture_id)
+    : '';
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs">
       <div className="flex max-h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-purple-500/40 bg-[#12141e] shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3">
           <div className="flex items-center gap-2.5">
-            <Gamepad2 className="h-5 w-5 text-purple-400" />
+            {bundle?.mode === 'flipbook_3d' ? (
+              <BookOpen className="h-5 w-5 text-amber-400" />
+            ) : (
+              <Gamepad2 className="h-5 w-5 text-purple-400" />
+            )}
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
                 游戏内交互模拟 {displayName ? `— 使用「${displayName}」` : bundle ? `— ${bundle.identifier}` : ''}
               </h2>
               <p className="text-[11px] text-slate-400">
-                支持键盘方向键 / WASD 导航、Enter 进入、空格返回，实时执行 render_controllers 与 Molang 显隐动画
+                {bundle?.mode === 'flipbook_3d'
+                  ? '3D 实体/翻页书模拟器：支持 ← / → 或 A / D 翻页、拖拽旋转 3D 书本视角、一键跳转汉化当前页'
+                  : '支持键盘方向键 / WASD 导航、Enter 进入、空格返回，实时执行 render_controllers 与 Molang 显隐动画'}
               </p>
             </div>
           </div>
@@ -529,13 +575,134 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
           {loading ? (
             <div className="flex flex-1 items-center justify-center py-24 text-sm text-slate-400">
               <Loader2 className="mr-2 h-5 w-5 animate-spin text-purple-400" />
-              正在解析图鉴渲染控制器、骨骼动画与几何体...
+              正在解析图鉴模型、翻页贴图与渲染规则...
             </div>
           ) : error ? (
             <div className="flex flex-1 items-center justify-center py-24 text-sm text-rose-400">{error}</div>
+          ) : bundle?.mode === 'flipbook_3d' ? (
+            /* ==================== MODE B: 3D FLIPBOOK SIMULATOR ==================== */
+            <div className="flex flex-1 flex-col gap-3">
+              {/* Flipbook top controls */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#161926] px-3 py-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={moveLeft}
+                    disabled={flipPageIdx <= 0}
+                    className="flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" /> 上一页
+                  </button>
+                  <span className="font-mono text-amber-300">
+                    第 {flipPageIdx + 1} / {flipPages.length} 页
+                  </span>
+                  <button
+                    onClick={moveRight}
+                    disabled={flipPageIdx >= flipPages.length - 1}
+                    className="flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                  >
+                    下一页 <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+
+                  {bundle.locales && bundle.locales.length > 1 && (
+                    <div className="ml-2 flex items-center gap-1 text-[11px] text-slate-400">
+                      <span>语言目录:</span>
+                      <select
+                        value={flipLocale}
+                        onChange={(e) => {
+                          setFlipLocale(e.target.value);
+                          setFlipPageIdx(0);
+                        }}
+                        className="rounded border border-slate-700 bg-[#0d1017] px-2 py-0.5 text-slate-200 outline-none"
+                      >
+                        {bundle.locales.map((loc) => (
+                          <option key={loc} value={loc}>
+                            {loc}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {bundle.geometry_3d && (
+                    <div className="flex items-center gap-0.5 rounded bg-[#0d1017] p-0.5 text-[11px]">
+                      <button
+                        onClick={() => setFlipView('3d')}
+                        className={`flex items-center gap-1 rounded px-2 py-1 ${
+                          flipView === '3d' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-400'
+                        }`}
+                      >
+                        <Box className="h-3 w-3" /> 3D 翻页书
+                      </button>
+                      <button
+                        onClick={() => setFlipView('2d')}
+                        className={`flex items-center gap-1 rounded px-2 py-1 ${
+                          flipView === '2d' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-400'
+                        }`}
+                      >
+                        <ImageIcon className="h-3 w-3" /> 2D 整页
+                      </button>
+                    </div>
+                  )}
+
+                  {currentFlipPage && (
+                    <button
+                      onClick={() => {
+                        onJumpToTexture(currentFlipPage.texture_id);
+                        onClose();
+                      }}
+                      className="flex items-center gap-1 rounded-md bg-amber-500 px-3 py-1 font-semibold text-slate-950 hover:bg-amber-400"
+                    >
+                      编辑当前页 ({currentFlipPage.label}) <ExternalLink className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Flipbook stage */}
+              {currentFlipPage && (
+                <div className="flex-1">
+                  {flipView === '3d' && bundle.geometry_3d ? (
+                    <BedrockModel3D
+                      key={bundle.geometry_3d.identifier + curFlipTexUrl}
+                      geometry={bundle.geometry_3d}
+                      textureUrl={curFlipTexUrl}
+                      height={470}
+                      autoRotateDefault={false}
+                    />
+                  ) : (
+                    <div className="checker-bg flex h-[470px] items-center justify-center overflow-auto rounded-xl border border-slate-800 p-4">
+                      <img
+                        src={curFlipTexUrl}
+                        alt={currentFlipPage.label}
+                        className="pixelated max-h-full max-w-full object-contain"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Quick page slider + strip */}
+              <div className="flex items-center gap-3 rounded-lg border border-slate-800 bg-[#161926] px-3 py-2">
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(0, flipPages.length - 1)}
+                  value={flipPageIdx}
+                  onChange={(e) => setFlipPageIdx(parseInt(e.target.value, 10))}
+                  className="flex-1 accent-amber-500"
+                />
+                {currentFlipPage && (
+                  <span className="font-mono text-[11px] text-slate-400">
+                    {currentFlipPage.pack_rel_path} ({currentFlipPage.width}×{currentFlipPage.height})
+                  </span>
+                )}
+              </div>
+            </div>
           ) : (
+            /* ==================== MODE A: MULTI-LAYER UI ATTACHABLE ==================== */
             <>
-              {/* 16:9 Live Game Screen */}
               <div className="flex flex-1 flex-col items-center">
                 <div className="relative w-full max-w-[820px]" style={{ aspectRatio: '16 / 9' }}>
                   <canvas
@@ -559,7 +726,6 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
                   )}
                 </div>
 
-                {/* Active textures strip — click to jump straight to editor */}
                 <div className="mt-3 w-full max-w-[820px] rounded-lg border border-slate-800 bg-[#161926] p-2.5">
                   <div className="mb-1.5 text-[11px] font-medium text-slate-400">
                     当前画面正在显示的贴图（点击可直接跳转汉化/微调）：
@@ -588,7 +754,6 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
 
               {/* Touch / Gamepad & State Inspector */}
               <div className="flex w-full shrink-0 flex-col gap-3 lg:w-64">
-                {/* Virtual Touch D-Pad */}
                 <div className="rounded-xl border border-slate-800 bg-[#161926] p-3">
                   <div className="mb-2 text-center text-xs font-medium text-slate-300">触屏 / 方向键模拟</div>
                   <div className="mx-auto grid w-36 grid-cols-3 gap-1.5">
@@ -640,7 +805,6 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
                   </div>
                 </div>
 
-                {/* Live Molang State Controls */}
                 <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#161926] p-3 text-xs">
                   <div className="font-medium text-amber-300">实时 Molang 状态</div>
 

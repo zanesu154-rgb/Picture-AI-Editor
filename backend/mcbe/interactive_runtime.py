@@ -1,8 +1,9 @@
-"""Interactive MCBE Attachable Guidebook Runtime Extractor.
+"""Universal Interactive MCBE Guidebook Runtime Extractor.
 
-Parses attachables, render_controllers, animation_controllers, UI animations,
-and `.geo.json` bone hierarchies into a compact JSON bundle that the frontend
-can simulate in real time with keyboard/touch controls and Molang evaluation.
+Supports BOTH major Bedrock guidebook architectures:
+1. `mode = "ui_layers"`: Multi-controller Molang 2D/3D UI attachables (e.g., AdventureCraft)
+2. `mode = "flipbook_3d"`: 3D Entity / Attachable flip-page books (e.g., More Biomes,
+   SoulCraft, Instant Structures/BaDiErQi, Easy Build/QingSongJianZao, Build Your Vehicle/ZaiJuGongFang)
 """
 from __future__ import annotations
 
@@ -15,6 +16,17 @@ from backend.mcbe.model3d_extractor import _extract_full_3d_geo
 
 _PAGE_EQ_RE = re.compile(r"v\.page_idx\s*==\s*(\d+)")
 _CAT_EQ_RE = re.compile(r"v\.category_idx\s*==\s*(\d+)")
+_NATURAL_SPLIT_RE = re.compile(r"(\d+)")
+_BOOK_KEYWORDS = (
+    "guide", "book", "manual", "wiki", "codex", "journal", "almanac",
+    "compendium", "menu", "gbook", "handbook", "tome", "grimoire",
+)
+_KNOWN_LOCALES = {
+    "en", "en_us", "en_gb", "zh", "zh_cn", "zh_tw",
+    "de", "fr", "es", "it", "ja", "jp", "ko", "kr",
+    "pt", "ru", "tr", "pl", "nl", "sv", "da", "fi",
+    "nb", "cs", "hu", "id", "uk", "vi", "th",
+}
 
 
 def _norm_tex(s: str) -> str:
@@ -24,6 +36,10 @@ def _norm_tex(s: str) -> str:
     if t.lower().endswith(".png"):
         t = t[:-4]
     return t
+
+
+def _natural_key(text: str) -> list[Any]:
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in _NATURAL_SPLIT_RE.split(text)]
 
 
 def _is_3d_geo(g: dict[str, Any]) -> bool:
@@ -155,32 +171,70 @@ def _parse_geo_hierarchy(geo_data: dict[str, Any]) -> tuple[dict[str, dict[str, 
     return out_2d, out_3d
 
 
-def _find_candidate_attachables(root_dir: Path) -> list[dict[str, Any]]:
-    """Find all attachables that look like interactive guidebooks/menus."""
+def _find_candidate_guidebooks(root_dir: Path) -> list[dict[str, Any]]:
+    """Find ALL interactive guidebooks (both multi-controller attachables and 3D entity/attachable flipbooks)."""
     found: list[tuple[int, dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+
     for p in sorted(root_dir.rglob("*.json")):
         rel = p.relative_to(root_dir).as_posix().lower()
-        if "/attachables/" not in f"/{rel}" and not rel.startswith("attachables/"):
+        is_attach = "/attachables/" in f"/{rel}" or rel.startswith("attachables/")
+        is_entity = "/entity/" in f"/{rel}" or rel.startswith("entity/")
+        if not (is_attach or is_entity):
             continue
         res = parse_jsonc(p.read_text(encoding="utf-8", errors="replace"))
         if not isinstance(res.data, dict):
             continue
-        att = res.data.get("minecraft:attachable")
-        if not isinstance(att, dict):
+        root_obj = res.data.get("minecraft:attachable") if is_attach else res.data.get("minecraft:client_entity")
+        if not isinstance(root_obj, dict):
             continue
-        desc = att.get("description")
+        desc = root_obj.get("description")
         if not isinstance(desc, dict):
+            continue
+
+        ident = str(desc.get("identifier", p.stem))
+        if ident in seen_ids:
             continue
         rcs = desc.get("render_controllers") or []
         texs = desc.get("textures") or {}
-        if len(rcs) >= 3 and len(texs) >= 3:
-            ident = str(desc.get("identifier", p.stem))
-            score = len(rcs) + len(texs) + (
-                100 if any(k in ident.lower() for k in ("guide", "book", "wiki", "codex", "manual")) else 0
-            )
-            found.append((score, desc))
+        geos = desc.get("geometry") or {}
+        if not isinstance(texs, dict) or not isinstance(geos, dict) or not geos:
+            continue
+
+        low_ident = ident.lower()
+        tex_blob = " ".join(str(v).lower() for v in list(texs.values())[:20])
+        is_book_named = any(k in low_ident for k in _BOOK_KEYWORDS) or any(
+            k in tex_blob for k in ("guidebook", "guide_book", "book_page", "/pages/", "bony_menu", "info_book")
+        )
+
+        # Type A: Multi-controller UI attachable (e.g., AdventureCraft)
+        if is_attach and len(rcs) >= 3 and len(texs) >= 3:
+            seen_ids.add(ident)
+            score = 200 + len(rcs) + len(texs)
+            found.append((score, {"mode": "ui_layers", "desc": desc}))
+            continue
+
+        # Type B: 3D Entity or Attachable Flip-Page Book (e.g., More Biomes, SoulCraft, BaDiErQi, QingSongJianZao, ZaiJuGongFang)
+        if is_book_named and len(texs) >= 2:
+            # Skip tiny cover/icon helper entities if there's a real multi-page book
+            if any(x in low_ident for x in ("_cover", "_icon", "_hand")) and len(texs) < 5:
+                continue
+            seen_ids.add(ident)
+            score = 100 + len(texs)
+            found.append((score, {"mode": "flipbook_3d", "desc": desc}))
+
     found.sort(key=lambda x: -x[0])
-    return [d for _, d in found]
+    return [item for _, item in found]
+
+
+def _resolve_tex_entry(tex_path: str, tex_lookup: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    norm = _norm_tex(tex_path).lower()
+    if norm in tex_lookup:
+        return tex_lookup[norm]
+    for k, v in tex_lookup.items():
+        if k.endswith("/" + norm) or norm.endswith("/" + k):
+            return v
+    return None
 
 
 def list_interactive_guidebook_items(
@@ -188,38 +242,39 @@ def list_interactive_guidebook_items(
     tex_lookup: dict[str, dict[str, Any]],
     lang_entries: list[dict[str, str]],
 ) -> list[dict[str, Any]]:
-    """Return lightweight list of triggerable guidebook items with Chinese display name & icon."""
+    """Return lightweight list of triggerable guidebook items (both UI-layer & 3D flipbook types)."""
     lang_by_key = {e.get("key", "").lower(): (e.get("zh") or e.get("en") or "") for e in lang_entries}
     items: list[dict[str, Any]] = []
 
-    for desc in _find_candidate_attachables(root_dir):
+    for cand in _find_candidate_guidebooks(root_dir):
+        desc = cand["desc"]
+        mode = cand["mode"]
         ident = str(desc.get("identifier", "guidebook"))
         short = ident.split(":")[-1]
-        # Resolve friendly Chinese name from .lang
         display_name = (
             lang_by_key.get(f"item.{ident}.name".lower())
+            or lang_by_key.get(f"entity.{ident}.name".lower())
             or lang_by_key.get(f"item.{short}.name".lower())
             or lang_by_key.get(f"item.{ident}".lower())
             or short
         )
-        # Strip MCBE § formatting codes and ~LINEBREAK~ / newline lore suffixes
         display_name = re.split(r"~LINEBREAK~|\\n|\n", display_name, maxsplit=1)[0]
         display_name = re.sub(r"§[0-9a-zA-Z]", "", display_name).strip() or short
 
         # Try to find item icon texture
         icon_tex_id: str | None = None
         att_tex = desc.get("textures") or {}
-        candidates = []
+        icon_cands = []
         if isinstance(att_tex.get("item"), str):
-            candidates.append(_norm_tex(att_tex["item"]).lower())
-        candidates.append(f"textures/items/{short}".lower())
-        for c in candidates:
+            icon_cands.append(_norm_tex(att_tex["item"]).lower())
+        icon_cands.append(f"textures/items/{short}".lower())
+        for c in icon_cands:
             if c in tex_lookup:
                 icon_tex_id = tex_lookup[c]["id"]
                 break
         if not icon_tex_id:
             for k, v in tex_lookup.items():
-                if k.endswith(f"/items/{short.lower()}"):
+                if f"/items/{short.lower()}" in f"/{k}" or k.endswith(f"/{short.lower()}"):
                     icon_tex_id = v["id"]
                     break
 
@@ -228,9 +283,96 @@ def list_interactive_guidebook_items(
                 "identifier": ident,
                 "display_name": display_name,
                 "icon_texture_id": icon_tex_id,
+                "mode": mode,
             }
         )
     return items
+
+
+def _extract_flipbook_bundle(
+    root_dir: Path,
+    desc: dict[str, Any],
+    tex_lookup: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Build a `flipbook_3d` runtime bundle for 3D entity/attachable flip-page books."""
+    ident = str(desc.get("identifier", "guidebook"))
+    textures: dict[str, str] = desc.get("textures") or {}
+    geometries: dict[str, str] = desc.get("geometry") or {}
+
+    # Pick primary 3D page geometry (`pages` > `default` > first non-empty)
+    geo_id = ""
+    for pref in ("pages", "default", "book"):
+        if isinstance(geometries.get(pref), str) and geometries[pref]:
+            geo_id = geometries[pref]
+            break
+    if not geo_id:
+        for gv in geometries.values():
+            if isinstance(gv, str) and gv:
+                geo_id = gv
+                break
+
+    geometry_3d: dict[str, Any] | None = None
+    if geo_id:
+        for p in root_dir.rglob("*.json"):
+            rel = p.relative_to(root_dir).as_posix().lower()
+            if not (rel.endswith(".geo.json") or "/models/" in f"/{rel}" or rel.startswith("models/")):
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            if geo_id not in txt:
+                continue
+            res = parse_jsonc(txt)
+            if isinstance(res.data, dict):
+                geometry_3d = _extract_full_3d_geo(res.data, geo_id)
+                if geometry_3d:
+                    break
+
+    # Collect page textures (filtering out UI cursor/highlight/empty helpers)
+    skip_keys = {"cursor", "cursor_open", "cursor_point", "cursor_pad", "highlight", "keys", "empty", "icon"}
+    pages: list[dict[str, Any]] = []
+    locales_found: set[str] = set()
+
+    for tk, tv in textures.items():
+        if not isinstance(tv, str) or tk.lower() in skip_keys:
+            continue
+        tinfo = _resolve_tex_entry(tv, tex_lookup)
+        if not tinfo:
+            continue
+        parts = tinfo["pack_rel_path"].lower().split("/")
+        locale = "default"
+        for seg in parts[:-1]:
+            if seg in _KNOWN_LOCALES:
+                locale = seg
+                break
+        locales_found.add(locale)
+        pages.append(
+            {
+                "key": tk,
+                "label": Path(tinfo["pack_rel_path"]).stem,
+                "texture_id": tinfo["id"],
+                "pack_rel_path": tinfo["pack_rel_path"],
+                "width": tinfo["width"],
+                "height": tinfo["height"],
+                "active_version_id": tinfo.get("active_version_id"),
+                "locale": locale,
+            }
+        )
+
+    pages.sort(key=lambda x: (x["locale"], _natural_key(x["label"]), _natural_key(x["key"])))
+    locales_sorted = sorted(locales_found)
+    # Prefer English or Chinese or default as initial locale
+    default_locale = (
+        "en" if "en" in locales_found
+        else ("zh" if "zh" in locales_found else ("default" if "default" in locales_found else (locales_sorted[0] if locales_sorted else "default")))
+    )
+
+    return {
+        "mode": "flipbook_3d",
+        "identifier": ident,
+        "geometry_3d": geometry_3d,
+        "pages": pages,
+        "locales": locales_sorted,
+        "default_locale": default_locale,
+    }
 
 
 def extract_interactive_guidebook(
@@ -238,41 +380,37 @@ def extract_interactive_guidebook(
     tex_lookup: dict[str, dict[str, Any]],
     identifier: str | None = None,
 ) -> dict[str, Any] | None:
-    """Find and bundle an interactive attachable guidebook for real-time browser simulation."""
-    candidates = _find_candidate_attachables(root_dir)
+    """Find and bundle an interactive guidebook (either `ui_layers` or `flipbook_3d`)."""
+    candidates = _find_candidate_guidebooks(root_dir)
     if not candidates:
         return None
-    best_att: dict[str, Any] | None = None
+    picked = None
     if identifier:
-        for d in candidates:
-            if str(d.get("identifier", "")) == identifier:
-                best_att = d
+        for c in candidates:
+            if str(c["desc"].get("identifier", "")) == identifier:
+                picked = c
                 break
-    if best_att is None:
-        best_att = candidates[0]
+    if picked is None:
+        picked = candidates[0]
 
+    if picked["mode"] == "flipbook_3d":
+        return _extract_flipbook_bundle(root_dir, picked["desc"], tex_lookup)
+
+    best_att = picked["desc"]
     ident = str(best_att.get("identifier", "guidebook"))
     att_textures: dict[str, str] = best_att.get("textures") or {}
     att_geometries: dict[str, str] = best_att.get("geometry") or {}
     att_animations: dict[str, str] = best_att.get("animations") or {}
     att_rcs = best_att.get("render_controllers") or []
 
-    # Map texture short key -> DB texture metadata
     textures_map: dict[str, dict[str, Any]] = {}
     for tk, tv in att_textures.items():
         if not isinstance(tv, str):
             continue
-        norm = _norm_tex(tv).lower()
-        found = tex_lookup.get(norm)
-        if not found:
-            for k, v in tex_lookup.items():
-                if k.endswith("/" + norm) or norm.endswith("/" + k):
-                    found = v
-                    break
+        found = _resolve_tex_entry(tv, tex_lookup)
         if found:
             textures_map[tk] = found
 
-    # 2. Load all render_controllers definitions
     rc_defs: dict[str, dict[str, Any]] = {}
     for p in root_dir.rglob("*.json"):
         rel = p.relative_to(root_dir).as_posix().lower()
@@ -282,12 +420,11 @@ def extract_interactive_guidebook(
         if isinstance(res.data, dict) and isinstance(res.data.get("render_controllers"), dict):
             rc_defs.update(res.data["render_controllers"])
 
-    # Resolve attachable render_controllers in exact draw order
     resolved_rcs: list[dict[str, Any]] = []
     used_geo_ids: set[str] = set()
     page_max = 0
     cat_counts: dict[int, int] = {}
-    entry_counts: dict[str, int] = {}  # "page:cat" -> count
+    entry_counts: dict[str, int] = {}
 
     for rc_entry in att_rcs:
         if isinstance(rc_entry, str):
@@ -298,7 +435,6 @@ def extract_interactive_guidebook(
         else:
             continue
 
-        # Skip the held 3D item controller (we are simulating the opened guidebook screen!)
         if rc_id.endswith(".item") or cond.strip() == "v.show_item":
             continue
 
@@ -336,7 +472,6 @@ def extract_interactive_guidebook(
 
         tex_exprs = [str(t) for t in (rc_def.get("textures") or [])]
 
-        # Infer navigation structure (pages, categories per page, entries per category)
         pm = _PAGE_EQ_RE.search(cond)
         cm = _CAT_EQ_RE.search(cond)
         if pm:
@@ -350,12 +485,10 @@ def extract_interactive_guidebook(
                         key = f"{p_idx}:{c_idx}"
                         entry_counts[key] = max(entry_counts.get(key, 0), len(arr_vals))
             else:
-                # e.g. entries.1 with Array.textures[v.category_idx]
                 for arr_vals in tex_arrays.values():
                     if len(arr_vals) > 0:
                         cat_counts[p_idx] = max(cat_counts.get(p_idx, 0), len(arr_vals))
 
-        # Check categories controller for total page count
         if "categories" in rc_id:
             for arr_vals in tex_arrays.values():
                 page_max = max(page_max, len(arr_vals) - 1)
@@ -372,7 +505,6 @@ def extract_interactive_guidebook(
             }
         )
 
-    # 3. Extract UI selection animations (tabs, categories, entries) + background_scrolling
     ui_bone_anims: dict[str, dict[str, Any]] = {}
     wanted_anim_ids = {
         v for k, v in att_animations.items()
@@ -395,7 +527,6 @@ def extract_interactive_guidebook(
                 for bname, bprops in (anim_obj.get("bones") or {}).items():
                     if not isinstance(bprops, dict):
                         continue
-                    # From global scale anim, only take background_scrolling (skip 200x background_far & 0.7 global scale)
                     if is_scale_anim and bname != "background_scrolling":
                         continue
                     entry = ui_bone_anims.setdefault(bname, {})
@@ -404,7 +535,6 @@ def extract_interactive_guidebook(
                     if "position" in bprops:
                         entry["position"] = bprops["position"]
 
-    # 4. Parse only the referenced .geo.json files (separating 2D UI planes from 3D models)
     geo_data: dict[str, dict[str, Any]] = {}
     geo_data_3d: dict[str, dict[str, Any]] = {}
     if used_geo_ids:
@@ -423,6 +553,7 @@ def extract_interactive_guidebook(
                         geo_data_3d[gid] = gval
 
     return {
+        "mode": "ui_layers",
         "identifier": ident,
         "textures": textures_map,
         "render_controllers": resolved_rcs,

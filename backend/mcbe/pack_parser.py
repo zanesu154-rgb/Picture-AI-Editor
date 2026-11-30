@@ -198,7 +198,7 @@ def scan_pack_directory(
             if not slices and geo_info.geo_ids:
                 g_slices = build_geo_uv_slices(geo_info.geo_ids, geo_boxes, w, h)
                 slices = [s.to_dict() for s in g_slices]
-            if triage_level == "review_needed" and slices:
+            if triage_level == "review_needed" and (slices or max(w, h) >= 256):
                 triage_level = "must_localize"
                 triage_score = max(triage_score, 72.0)
             if "实体图鉴" not in triage_reason and "附着图鉴" not in triage_reason:

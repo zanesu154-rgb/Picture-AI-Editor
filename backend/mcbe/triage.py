@@ -185,6 +185,16 @@ def compute_pixel_text_score(img: Image.Image) -> tuple[float, int]:
     return 0.0, 0
 
 
+_OTHER_LOCALE_SEGMENTS = {
+    "de", "de_de", "fr", "fr_fr", "fr_ca", "es", "es_es", "es_mx",
+    "it", "it_it", "ja", "ja_jp", "jp", "ko", "ko_kr", "kr",
+    "pt", "pt_br", "pt_pt", "ru", "ru_ru", "tr", "tr_tr", "pl", "pl_pl",
+    "nl", "nl_nl", "sv", "sv_se", "da", "da_dk", "fi", "fi_fi",
+    "nb", "nb_no", "cs", "cs_cz", "hu", "hu_hu", "id", "id_id",
+    "uk", "uk_ua", "vi", "vi_vn", "th", "th_th", "bg", "el", "sk",
+}
+
+
 def triage_texture(
     pack_rel_path: str,
     img: Image.Image,
@@ -195,6 +205,9 @@ def triage_texture(
     """Classify a single texture into must_localize / review_needed / skip_suggested."""
     w, h = img.size
     low_path = pack_rel_path.lower()
+    # Strip leading `textures/` so `"text"` never false-matches the folder prefix!
+    rel_no_prefix = low_path[9:] if low_path.startswith("textures/") else low_path
+    path_parts = set(rel_no_prefix.split("/")[:-1])
     reasons: list[str] = []
     score = 0.0
 
@@ -208,8 +221,19 @@ def triage_texture(
     else:
         source_kind = "other"
 
+    # Skip non-English / non-Chinese locale subfolders in multi-language guidebooks (e.g. /de/, /fr/, /ja/)
+    other_loc = path_parts & _OTHER_LOCALE_SEGMENTS
+    if other_loc:
+        loc_tag = sorted(other_loc)[0]
+        return TriageResult(
+            source_kind=source_kind,
+            triage_level="skip_suggested",
+            score=4.0,
+            reason=f"其他语言版本目录 ({loc_tag})，汉化通常仅需处理 en 或默认目录",
+        )
+
     # Quick skip for standard vanilla-sized block/item/particle sprites outside UI/guidebook
-    if source_kind == "other" and max(w, h) <= 64 and not any(k in low_path for k in _GUIDEBOOK_KEYWORDS):
+    if source_kind == "other" and max(w, h) <= 64 and not any(k in rel_no_prefix for k in _GUIDEBOOK_KEYWORDS):
         return TriageResult(
             source_kind="other",
             triage_level="skip_suggested",
@@ -221,10 +245,10 @@ def triage_texture(
     if entity_refs:
         book_entities = [r for r in entity_refs if r.is_book_like]
         if book_entities:
-            score += 48.0
+            score += 52.0
             reasons.append(f"实体图鉴模型引用 ({book_entities[0].entity_id})")
-        elif max(w, h) >= 256:
-            score += 18.0
+        elif max(w, h) >= 256 and any(k in rel_no_prefix for k in _GUIDEBOOK_KEYWORDS + _UI_TEXT_KEYWORDS):
+            score += 24.0
             reasons.append(f"大尺寸实体贴图 ({w}×{h})，疑似翻页书/展板实体")
         else:
             return TriageResult(
@@ -263,15 +287,15 @@ def triage_texture(
         score -= 25.0
         reasons.append("含同名 .json 9-slice 配置")
 
-    # 3. Path keyword signals
-    if any(k in low_path for k in _GUIDEBOOK_KEYWORDS):
-        score += 28.0
+    # 3. Path keyword signals (evaluated on rel_no_prefix without leading `textures/`)
+    if any(k in rel_no_prefix for k in _GUIDEBOOK_KEYWORDS):
+        score += 30.0
         reasons.append("路径含图鉴/书页关键词")
-    elif any(k in low_path for k in _UI_TEXT_KEYWORDS):
+    elif any(k in rel_no_prefix for k in _UI_TEXT_KEYWORDS):
         score += 14.0
         reasons.append("路径含 UI 文本关键词")
 
-    if any(k in low_path for k in _SKIP_KEYWORDS) and max(w, h) <= 96:
+    if any(k in rel_no_prefix for k in _SKIP_KEYWORDS) and max(w, h) <= 96:
         score -= 28.0
         reasons.append("疑似纯图标/按钮装饰元素")
 
@@ -280,8 +304,8 @@ def triage_texture(
         score -= 22.0
         reasons.append(f"方形小图标 ({w}×{h})，通常为表单按钮图标")
 
-    # 4. Pixel text-band heuristic
-    if max(w, h) >= 64:
+    # 4. Pixel text-band heuristic (skip ordinary particles/mobs unless UI or guidebook)
+    if max(w, h) >= 64 and (source_kind != "other" or score >= 14.0):
         px_score, bands = compute_pixel_text_score(img)
         score += px_score
         if bands >= 2:
