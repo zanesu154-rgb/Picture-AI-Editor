@@ -196,12 +196,48 @@ def _find_floating_panel_data(root_dir: Path) -> dict[str, Any] | None:
     return None
 
 
+def _parse_js_literal_obj(raw: str) -> Any:
+    """Safely parse a simple JS object/array literal that may use hex integers (0x400) and single quotes."""
+    cleaned = re.sub(r"0x([0-9a-fA-F]+)", lambda m: str(int(m.group(1), 16)), raw)
+    cleaned = cleaned.replace("'", '"')
+    cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
+    return json.loads(cleaned)
+
+
+def _find_hotspot_menu_data(root_dir: Path) -> dict[str, Any] | None:
+    """Detect script-driven hotspot floating menus (e.g. BaDiErQi / Instant Structures `bony:struct_menu`)."""
+    for p in root_dir.rglob("*.js"):
+        rel = p.relative_to(root_dir).as_posix().lower()
+        if "/scripts/" not in f"/{rel}" and not rel.startswith("scripts/"):
+            continue
+        try:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "export const HOTSPOTS" not in txt or "export const PAGES" not in txt:
+            continue
+        m_panel = re.search(r"export\s+const\s+PANEL\s*=\s*(\{[^;]+\});", txt)
+        m_hot = re.search(r"export\s+const\s+HOTSPOTS\s*=\s*(\[\[[\s\S]*?\]\]);", txt)
+        m_pages = re.search(r"export\s+const\s+PAGES\s*=\s*(\{[^;]+\});", txt)
+        if not (m_hot and m_pages):
+            continue
+        try:
+            panel_meta = _parse_js_literal_obj(m_panel.group(1)) if m_panel else {"width": 1024, "height": 640}
+            hotspots = _parse_js_literal_obj(m_hot.group(1))
+            pages = _parse_js_literal_obj(m_pages.group(1))
+        except Exception:
+            continue
+        if isinstance(hotspots, list) and isinstance(pages, dict) and len(pages) >= 2:
+            return {"panel": panel_meta, "hotspots": hotspots, "pages": pages}
+    return None
+
+
 def _find_candidate_guidebooks(root_dir: Path) -> list[dict[str, Any]]:
     """Find ALL interactive guidebooks (UI-layer attachables, floating panel menus, and 3D flipbooks)."""
     found: list[tuple[int, dict[str, Any]]] = []
     seen_ids: set[str] = set()
 
-    # Type C: Script-driven interactive floating panel menus (e.g., QingSongJianZao eb:panel_menu)
+    # Type C1: Script-driven multi-entity floating panel menus (e.g., QingSongJianZao eb:panel_menu)
     panels_def = _find_floating_panel_data(root_dir)
     if panels_def:
         home_key = "menu" if "menu" in panels_def else next(iter(panels_def.keys()))
@@ -221,6 +257,35 @@ def _find_candidate_guidebooks(root_dir: Path) -> list[dict[str, Any]]:
                 },
             )
         )
+
+    # Type C2: Single-entity multi-page hotspot floating menus (e.g., BaDiErQi bony:struct_menu)
+    hotspot_def = _find_hotspot_menu_data(root_dir)
+    if hotspot_def:
+        # Find the matching client entity whose textures contain page_0 / p0
+        for p in sorted(root_dir.rglob("*.json")):
+            rel = p.relative_to(root_dir).as_posix().lower()
+            if "/entity/" not in f"/{rel}" and not rel.startswith("entity/"):
+                continue
+            res = parse_jsonc(p.read_text(encoding="utf-8", errors="replace"))
+            ce = (res.data or {}).get("minecraft:client_entity") if isinstance(res.data, dict) else None
+            desc = ce.get("description") if isinstance(ce, dict) else None
+            if not isinstance(desc, dict):
+                continue
+            texs = desc.get("textures") or {}
+            if isinstance(texs, dict) and ("p0" in texs or any("page_0" in str(v).lower() for v in texs.values())):
+                ident = str(desc.get("identifier", p.stem))
+                seen_ids.add(ident)
+                found.append(
+                    (
+                        240 + len(hotspot_def["pages"]),
+                        {
+                            "mode": "floating_panel",
+                            "desc": desc,
+                            "hotspot_def": hotspot_def,
+                        },
+                    )
+                )
+                break
 
     for p in sorted(root_dir.rglob("*.json")):
         rel = p.relative_to(root_dir).as_posix().lower()
@@ -779,6 +844,129 @@ def _extract_floating_panel_bundle(
     }
 
 
+def _extract_hotspot_panel_bundle(
+    desc: dict[str, Any],
+    hotspot_def: dict[str, Any],
+    tex_lookup: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Build a floating_panel bundle from a single-entity HOTSPOTS/PAGES menu (e.g. BaDiErQi bony:struct_menu)."""
+    ident = str(desc.get("identifier", "menu"))
+    texs = desc.get("textures") or {}
+    panel_meta = hotspot_def.get("panel") or {}
+    width = int(panel_meta.get("width") or 1024)
+    height = int(panel_meta.get("height") or 640)
+    hotspots: list[list[float]] = hotspot_def.get("hotspots") or []
+    pages_map: dict[str, int] = hotspot_def.get("pages") or {}
+
+    all_keys = list(pages_map.keys())
+    home_key = "home" if "home" in pages_map else (all_keys[0] if all_keys else "page_0")
+
+    # Map left sidebar hotspot indices (0..6 + 45) to menu page keys
+    sidebar_targets: list[tuple[int, str, str]] = [
+        (0, "sidebar:home", "home"),
+        (1, "sidebar:houses", "grid_houses"),
+        (2, "sidebar:farms", "grid_farms"),
+        (3, "sidebar:trees", "grid_trees"),
+        (4, "sidebar:walls", "grid_walls"),
+        (5, "sidebar:random", "grid_random"),
+        (6, "sidebar:settings", "settings_general"),
+        (45, "sidebar:support", "support"),
+    ]
+    settings_pages = [k for k in all_keys if k.startswith("settings_")]
+
+    def _hs_btn(idx: int, bid: str, target: str | None) -> dict[str, Any] | None:
+        if idx < 0 or idx >= len(hotspots):
+            return None
+        h = hotspots[idx]
+        if not isinstance(h, list) or len(h) < 4:
+            return None
+        return {
+            "id": bid,
+            "x": float(h[0]),
+            "y": float(h[1]),
+            "w": float(h[2]),
+            "h": float(h[3]),
+            "target_panel": target if (target and target in pages_map) else None,
+            "uv_normal": None,
+            "uv_hover": None,
+            "uv_on": None,
+            "uv_content": None,
+            "hidden_default": False,
+        }
+
+    panels_out: dict[str, dict[str, Any]] = {}
+    for pkey, pidx in pages_map.items():
+        # Resolve page texture (p0..pN or page_0..page_N)
+        tex_path = texs.get(f"p{pidx}")
+        if not tex_path:
+            for tv in texs.values():
+                if isinstance(tv, str) and tv.lower().endswith(f"page_{pidx}"):
+                    tex_path = tv
+                    break
+        base_tex = _resolve_tex_entry(str(tex_path), tex_lookup) if isinstance(tex_path, str) else None
+
+        buttons: list[dict[str, Any]] = []
+        # Always include the 8 left sidebar navigation buttons
+        for h_idx, bid, target in sidebar_targets:
+            b = _hs_btn(h_idx, bid, target)
+            if b:
+                buttons.append(b)
+        # Close / Home button at hotspot 7
+        close_b = _hs_btn(7, "close", home_key if pkey != home_key else None)
+        if close_b:
+            buttons.append(close_b)
+
+        # Grid pages: 8 structure cards (hotspots 12..19) -> detail view
+        if pkey.startswith("grid_"):
+            for slot_i in range(8):
+                b = _hs_btn(12 + slot_i, f"card:{slot_i}", "detail")
+                if b:
+                    buttons.append(b)
+        # Settings pages: top tabs (8..11) + prev/next (20..21) to switch between all settings pages
+        elif pkey.startswith("settings_") and settings_pages:
+            for ti in range(min(4, len(settings_pages))):
+                b = _hs_btn(8 + ti, f"tab:{settings_pages[ti]}", settings_pages[ti])
+                if b:
+                    buttons.append(b)
+            cur_si = settings_pages.index(pkey) if pkey in settings_pages else 0
+            prev_s = settings_pages[(cur_si - 1) % len(settings_pages)]
+            next_s = settings_pages[(cur_si + 1) % len(settings_pages)]
+            bp = _hs_btn(20, "prev_settings", prev_s)
+            bn = _hs_btn(21, "next_settings", next_s)
+            if bp:
+                buttons.append(bp)
+            if bn:
+                buttons.append(bn)
+        # Detail page: back button at hotspot 20 or 23
+        elif pkey == "detail":
+            bb = _hs_btn(23, "back", home_key)
+            if bb:
+                buttons.append(bb)
+
+        panels_out[pkey] = {
+            "key": pkey,
+            "id": f"{ident}:{pkey}",
+            "width": width,
+            "height": height,
+            "tex_w": width,
+            "tex_h": height,
+            "board_uv": [0.0, 0.0, float(width), float(height)],
+            "base_texture": base_tex,
+            "lang_textures": {},
+            "buttons": buttons,
+            "decors": [],
+        }
+
+    return {
+        "mode": "floating_panel",
+        "identifier": ident,
+        "home_panel": home_key,
+        "locales": [],
+        "default_locale": "default",
+        "panels": panels_out,
+    }
+
+
 def extract_interactive_guidebook(
     root_dir: Path,
     tex_lookup: dict[str, dict[str, Any]],
@@ -798,6 +986,8 @@ def extract_interactive_guidebook(
         picked = candidates[0]
 
     if picked["mode"] == "floating_panel":
+        if picked.get("hotspot_def"):
+            return _extract_hotspot_panel_bundle(picked["desc"], picked["hotspot_def"], tex_lookup)
         return _extract_floating_panel_bundle(root_dir, picked["panels_def"], picked["home_panel"], tex_lookup)
     if picked["mode"] == "flipbook_3d":
         return _extract_flipbook_bundle(root_dir, picked["desc"], tex_lookup)
