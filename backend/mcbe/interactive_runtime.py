@@ -576,7 +576,7 @@ def _apply_open_book_pose(root_dir: Path, desc: dict[str, Any], geometry_3d: dic
                     parent_name = z_hinged[0].get("parent")
                     target_root = bone_by_name.get(parent_name) if parent_name else None
                     if target_root and target_root["rotation"] == [0.0, 0.0, 0.0]:
-                        target_root["rotation"] = [90.0, 90.0, 0.0]
+                        target_root["rotation"] = [90.0, 90.0, 180.0]
                 return
 
 
