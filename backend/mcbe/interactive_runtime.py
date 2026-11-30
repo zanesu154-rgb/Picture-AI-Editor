@@ -1659,26 +1659,47 @@ def _extract_generic_rp_panel_bundle(
                         "hidden_default": False,
                     }
                 )
-            # Add RP item/block icons on the page
+            # Add 2D RP item icons on the page (skip 64x64+ 3D block UV unwrap sheets that require 3D block rendering)
             for ic_i, ic_raw in enumerate(sp.get("i") or []):
                 if not isinstance(ic_raw, list) or len(ic_raw) < 4 or not isinstance(ic_raw[3], str):
                     continue
                 cx, cy, sz, item_id = float(ic_raw[0]), float(ic_raw[1]), float(ic_raw[2]), ic_raw[3]
                 short = item_id.split(":")[-1].lower()
-                icon_tex = icon_by_stem.get(short)
-                if icon_tex:
-                    page_slots.append(
+                if item_id.startswith("minecraft:"):
+                    page_buttons.append(
                         {
-                            "id": f"icon_{ic_i}_{short}",
+                            "id": f"原版材料: {short}",
                             "x": ox + cx - sz / 2.0,
                             "y": oy + cy - sz / 2.0,
                             "w": sz,
                             "h": sz,
-                            "kind": "value",
-                            "options": [icon_tex],
-                            "default_idx": 0,
+                            "target_panel": None,
+                            "uv_normal": None,
+                            "uv_hover": None,
+                            "uv_on": None,
+                            "uv_content": None,
+                            "hidden_default": False,
                         }
                     )
+                    continue
+                icon_tex = icon_by_stem.get(short)
+                if icon_tex:
+                    rel_low = f"/{str(icon_tex.get('pack_rel_path') or '').lower()}"
+                    iw = int(icon_tex.get("width") or 0)
+                    ih = int(icon_tex.get("height") or 0)
+                    if "/items/" in rel_low or (0 < iw <= 32 and 0 < ih <= 32):
+                        page_slots.append(
+                            {
+                                "id": f"icon_{ic_i}_{short}",
+                                "x": ox + cx - sz / 2.0,
+                                "y": oy + cy - sz / 2.0,
+                                "w": sz,
+                                "h": sz,
+                                "kind": "value",
+                                "options": [icon_tex],
+                                "default_idx": 0,
+                            }
+                        )
 
         panels_out[pkey] = {
             "key": pkey,
