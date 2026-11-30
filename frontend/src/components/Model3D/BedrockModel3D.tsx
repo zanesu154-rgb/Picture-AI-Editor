@@ -30,10 +30,17 @@ function applyFaceUv(
   th: number
 ) {
   // Three.js BoxGeometry face order: 0:+X(east), 1:-X(west), 2:+Y(up), 3:-Y(down), 4:+Z(south), 5:-Z(north)
-  const u0 = u / tw;
-  const u1 = (u + uw) / tw;
+  let u0 = u / tw;
+  let u1 = (u + uw) / tw;
   const v0 = 1 - v / th;
   const v1 = 1 - (v + vh) / th;
+  // Because X is negated when converting Bedrock (+X left) to Three.js (+X right),
+  // top (+Y) and bottom (-Y) faces must swap u0/u1 to keep outer/inner edges and text un-mirrored.
+  if (faceIdx === 2 || faceIdx === 3) {
+    const tmp = u0;
+    u0 = u1;
+    u1 = tmp;
+  }
   const base = faceIdx * 4;
   // Standard BoxGeometry quad vertex order: (top-left, top-right, bottom-left, bottom-right)
   uvAttr.setXY(base + 0, u0, v0);
@@ -47,6 +54,7 @@ function buildCubeMesh(
   tw: number,
   th: number,
   material: THREE.Material,
+  frontSideMaterial: THREE.Material,
   bonePivot: [number, number, number]
 ): THREE.Object3D {
   const inf = cube.inflate || 0;
@@ -57,7 +65,12 @@ function buildCubeMesh(
   const geom = new THREE.BoxGeometry(sx, sy, sz);
   const uvAttr = geom.attributes.uv as THREE.BufferAttribute;
 
+  let useFrontSide = false;
   if (cube.uv_faces) {
+    const f = cube.uv_faces;
+    if ((f.up && f.down) || (f.north && f.south) || (f.east && f.west)) {
+      useFrontSide = true;
+    }
     const map: [number, keyof NonNullable<typeof cube.uv_faces>][] = [
       [0, 'east'],
       [1, 'west'],
@@ -67,9 +80,9 @@ function buildCubeMesh(
       [5, 'north'],
     ];
     for (const [fIdx, key] of map) {
-      const f = cube.uv_faces[key];
-      if (f) {
-        applyFaceUv(uvAttr, fIdx, f.uv[0], f.uv[1], f.uv_size[0], f.uv_size[1], tw, th);
+      const face = cube.uv_faces[key];
+      if (face) {
+        applyFaceUv(uvAttr, fIdx, face.uv[0], face.uv[1], face.uv_size[0], face.uv_size[1], tw, th);
       } else {
         // Hide unused face by mapping to 0x0
         applyFaceUv(uvAttr, fIdx, 0, 0, 0, 0, tw, th);
@@ -105,7 +118,7 @@ function buildCubeMesh(
   const cy = cube.origin[1] + cube.size[1] / 2;
   const cz = cube.origin[2] + cube.size[2] / 2;
 
-  const mesh = new THREE.Mesh(geom, material);
+  const mesh = new THREE.Mesh(geom, useFrontSide ? frontSideMaterial : material);
 
   if (cube.rotation && (cube.rotation[0] || cube.rotation[1] || cube.rotation[2])) {
     const piv = cube.pivot || bonePivot;
@@ -184,23 +197,25 @@ export function BedrockModel3D({
 
     let disposed = false;
     const createdTextures: THREE.Texture[] = [];
-    const materialsByUrl = new Map<string, THREE.MeshBasicMaterial | THREE.MeshLambertMaterial>();
+    const materialsByUrl = new Map<
+      string,
+      {
+        doubleMat: THREE.MeshBasicMaterial | THREE.MeshLambertMaterial;
+        frontMat: THREE.MeshBasicMaterial | THREE.MeshLambertMaterial;
+      }
+    >();
 
-    const getMaterialForUrl = (url: string): THREE.MeshBasicMaterial | THREE.MeshLambertMaterial => {
+    const getMaterialsForUrl = (url: string) => {
       const existing = materialsByUrl.get(url);
       if (existing) return existing;
-      const mat = unlitEmissive
-        ? new THREE.MeshBasicMaterial({
-            transparent: true,
-            alphaTest: 0.01,
-            side: THREE.DoubleSide,
-          })
-        : new THREE.MeshLambertMaterial({
-            transparent: true,
-            alphaTest: 0.01,
-            side: THREE.DoubleSide,
-          });
-      materialsByUrl.set(url, mat);
+      const doubleMat = unlitEmissive
+        ? new THREE.MeshBasicMaterial({ transparent: true, alphaTest: 0.01, side: THREE.DoubleSide })
+        : new THREE.MeshLambertMaterial({ transparent: true, alphaTest: 0.01, side: THREE.DoubleSide });
+      const frontMat = unlitEmissive
+        ? new THREE.MeshBasicMaterial({ transparent: true, alphaTest: 0.01, side: THREE.FrontSide })
+        : new THREE.MeshLambertMaterial({ transparent: true, alphaTest: 0.01, side: THREE.FrontSide });
+      const pair = { doubleMat, frontMat };
+      materialsByUrl.set(url, pair);
 
       const applyTex = (tex: THREE.Texture) => {
         if (disposed) {
@@ -213,8 +228,10 @@ export function BedrockModel3D({
         tex.colorSpace = THREE.SRGBColorSpace;
         tex.needsUpdate = true;
         createdTextures.push(tex);
-        mat.map = tex;
-        mat.needsUpdate = true;
+        doubleMat.map = tex;
+        doubleMat.needsUpdate = true;
+        frontMat.map = tex;
+        frontMat.needsUpdate = true;
       };
 
       const img = new Image();
@@ -266,7 +283,7 @@ export function BedrockModel3D({
         applyTex(loader.load(url));
       };
       img.src = url;
-      return mat;
+      return pair;
     };
 
     const rootGroup = new THREE.Group();
@@ -304,9 +321,11 @@ export function BedrockModel3D({
 
       if (isolatedBone === '__all__' || isolatedBone === bone.name) {
         const boneUrl = (boneTextureUrls && boneTextureUrls[bone.name]) || textureUrl;
-        const mat = getMaterialForUrl(boneUrl);
+        const { doubleMat, frontMat } = getMaterialsForUrl(boneUrl);
         for (const cube of bone.cubes) {
-          entry.group.add(buildCubeMesh(cube, geometry.texture_width, geometry.texture_height, mat, bone.pivot));
+          entry.group.add(
+            buildCubeMesh(cube, geometry.texture_width, geometry.texture_height, doubleMat, frontMat, bone.pivot)
+          );
         }
       }
     }
@@ -394,7 +413,10 @@ export function BedrockModel3D({
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', onResize);
       createdTextures.forEach((t) => t.dispose());
-      materialsByUrl.forEach((m) => m.dispose());
+      materialsByUrl.forEach((pair) => {
+        pair.doubleMat.dispose();
+        pair.frontMat.dispose();
+      });
       renderer.dispose();
     };
   }, [geometry, textureUrl, boneTexKey, height, embedded, unlitEmissive, alphaBoost, isolatedBone]);
