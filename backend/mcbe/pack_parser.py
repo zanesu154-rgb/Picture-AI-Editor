@@ -169,11 +169,31 @@ def scan_pack_directory(
     backdrop_ref_by_tid: dict[str, str] = {}
     stem_to_tid: dict[str, str] = {}
 
-    for png_path in sorted(root_dir.rglob("*.png")):
-        if not png_path.is_file():
-            continue
+    # Pre-scan sibling subdirectories so 2-letter creator namespaces (e.g. `ac/nl/` = Norse Legends)
+    # are NOT mistaken for non-English locale folders unless sibling locales (e.g. `en`, `de`, `ja`) exist.
+    from backend.mcbe.triage import _OTHER_LOCALE_SEGMENTS
+
+    _ALL_LOCALE_TAGS = _OTHER_LOCALE_SEGMENTS | {"en", "en_us", "en_gb", "zh", "zh_cn", "zh_tw"}
+    png_paths = [p for p in sorted(root_dir.rglob("*.png")) if p.is_file()]
+    parent_to_children: dict[str, set[str]] = {}
+    for pp in png_paths:
+        pr = _extract_pack_rel_path(pp.relative_to(root_dir).as_posix()).lower()
+        segs = pr.split("/")[:-1]
+        for idx in range(len(segs)):
+            parent_to_children.setdefault("/".join(segs[:idx]), set()).add(segs[idx])
+
+    for png_path in png_paths:
         rel_posix = png_path.relative_to(root_dir).as_posix()
         pack_rel = _extract_pack_rel_path(rel_posix)
+
+        confirmed_non_en: str | None = None
+        segs_low = pack_rel.lower().split("/")[:-1]
+        for idx, seg in enumerate(segs_low):
+            if seg in _OTHER_LOCALE_SEGMENTS:
+                siblings = parent_to_children.get("/".join(segs_low[:idx]), set())
+                if len(siblings & _ALL_LOCALE_TAGS) >= 2:
+                    confirmed_non_en = seg
+                    break
 
         try:
             with Image.open(png_path) as img:
@@ -182,7 +202,7 @@ def scan_pack_directory(
                 ent_refs = _lookup_entity_refs(pack_rel, entity_refs)
                 geo_info = _lookup_geo_info(pack_rel, geo_infos)
                 has_nine = _has_nineslice_sidecar(png_path)
-                triage = triage_texture(pack_rel, img, ui_usage, ent_refs, has_nine)
+                triage = triage_texture(pack_rel, img, ui_usage, ent_refs, has_nine, confirmed_non_en)
         except Exception as exc:
             diagnostics.append(f"无法读取贴图 {rel_posix}: {exc}")
             continue

@@ -41,6 +41,7 @@ STRICT OUTPUT REQUIREMENT:
 2. Read from `os.environ["INPUT_PNG"]` and ALWAYS write the final RGBA PNG with IDENTICAL dimensions to `os.environ["OUTPUT_PNG"]`.
 3. Never use anti-aliased rendering (`fontmode = "1"` is enforced by `pixel_toolkit`).
 4. Preserve all non-text sprites, icons, frames, and borders verbatim from `orig_arr`.
+5. NEVER wrap text rendering in a silent `try/except` that falls back to saving the unmodified original image — let exceptions surface clearly, and ensure every English text region is visibly replaced with Chinese pixels.
 """.strip()
 
 

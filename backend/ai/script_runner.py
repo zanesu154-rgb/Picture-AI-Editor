@@ -103,6 +103,21 @@ def execute_localization_script(
         )
 
     diff_stats = make_diff_image(orig_png_path, output_png_path, diff_png_path)
+    if int(diff_stats.get("changed_pixels") or 0) == 0:
+        return ScriptRunResult(
+            ok=False,
+            stdout=proc.stdout,
+            stderr=(
+                (proc.stderr + "\n" if proc.stderr else "")
+                + "脚本正常退出且写入了 OUTPUT_PNG，但输出图像与原图完全相同（0 像素改动）。"
+                + "请勿使用 try/except 静默吞掉渲染异常并保存原图，请确保实际擦除英文并绘制了中文像素文字。"
+            ),
+            output_png_path=None,
+            diff_png_path=None,
+            diff_stats=diff_stats,
+            audit_issues=[],
+        )
+
     audit_issues = audit_custom_uv_slices(orig_png_path, output_png_path, uv_slices or [])
 
     return ScriptRunResult(

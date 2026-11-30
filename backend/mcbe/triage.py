@@ -201,13 +201,13 @@ def triage_texture(
     ui_usage: TextureUiUsage | None,
     entity_refs: list[EntityTextureRef] | None,
     has_nineslice_json: bool = False,
+    confirmed_non_en_locale: str | None = None,
 ) -> TriageResult:
     """Classify a single texture into must_localize / review_needed / skip_suggested."""
     w, h = img.size
     low_path = pack_rel_path.lower()
     # Strip leading `textures/` so `"text"` never false-matches the folder prefix!
     rel_no_prefix = low_path[9:] if low_path.startswith("textures/") else low_path
-    path_parts = set(rel_no_prefix.split("/")[:-1])
     reasons: list[str] = []
     score = 0.0
 
@@ -221,15 +221,13 @@ def triage_texture(
     else:
         source_kind = "other"
 
-    # Skip non-English / non-Chinese locale subfolders in multi-language guidebooks (e.g. /de/, /fr/, /ja/)
-    other_loc = path_parts & _OTHER_LOCALE_SEGMENTS
-    if other_loc:
-        loc_tag = sorted(other_loc)[0]
+    # Skip non-English / non-Chinese locale subfolders ONLY when sibling locale dirs exist (e.g. /en/ + /de/ + /ja/)
+    if confirmed_non_en_locale:
         return TriageResult(
             source_kind=source_kind,
             triage_level="skip_suggested",
             score=4.0,
-            reason=f"其他语言版本目录 ({loc_tag})，汉化通常仅需处理 en 或默认目录",
+            reason=f"其他语言版本目录 ({confirmed_non_en_locale})，汉化通常仅需处理 en 或默认目录",
         )
 
     # Quick skip for standard vanilla-sized block/item/particle sprites outside UI/guidebook

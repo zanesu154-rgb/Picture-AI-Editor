@@ -230,11 +230,11 @@ async def generate_localization(project_id: str, texture_id: str, body: Generate
 
     run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
 
-    # Optional single automatic retry on Python runtime/syntax error
+    # Optional single automatic retry on Python runtime/syntax error or 0-pixel no-op
     if not run_res.ok and body.auto_retry_on_error:
         fix_prompt, _ = build_error_fix_request(script_code, run_res.stderr)
         try:
-            fix_reply = await call_vision_llm(profile, system_prompt, fix_prompt, [])
+            fix_reply = await call_vision_llm(profile, system_prompt, fix_prompt, images)
             script_code = extract_python_code(fix_reply)
             run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
         except Exception:
