@@ -564,6 +564,19 @@ def _apply_open_book_pose(root_dir: Path, desc: dict[str, Any], geometry_3d: dic
                     bone_by_name[bname]["rotation"] = [cur[0] + rot[0], cur[1] + rot[1], cur[2] + rot[2]]
                     applied = True
             if applied:
+                # If covers open around the Z-axis on horizontal (size[1]==0) planes (first-person attachable book rig
+                # such as More Biomes pu_biomes:info_book), rotate the parent book bone upright facing the viewer.
+                z_hinged = [
+                    b for b in bone_by_name.values()
+                    if abs(b["rotation"][2]) >= 45.0
+                    and abs(b["rotation"][1]) < 15.0
+                    and any(len(c.get("size") or []) == 3 and float(c["size"][1]) == 0.0 for c in (b.get("cubes") or []))
+                ]
+                if len(z_hinged) >= 2:
+                    parent_name = z_hinged[0].get("parent")
+                    target_root = bone_by_name.get(parent_name) if parent_name else None
+                    if target_root and target_root["rotation"] == [0.0, 0.0, 0.0]:
+                        target_root["rotation"] = [90.0, 90.0, 0.0]
                 return
 
 
