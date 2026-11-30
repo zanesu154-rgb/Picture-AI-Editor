@@ -29,9 +29,17 @@ Localize Minecraft Bedrock Edition guidebook and UI texture spritesheets into cr
 
    * Align 12px titles directly to the original 12px title top `ty = orig_ty`.
 
-4. **Shadow Direction**: Always use **BOTTOM-LEFT `(-1, +1)`** shadow (`#000000` on list pages; `#3C1E2F` on categories, common headers, content pages, and UI).
+4. **Text Shadow (Strictly Match Original — NEVER Invent Shadows)**:
+
+   * **Always inspect the original English text pixels first!** Many guidebooks (e.g., parchment/paper pages, dark-ink books, clean UI sheets) have **NO text shadow at all**.
+
+   * **If the original English text has NO shadow**, you **MUST** render flat text with `shadow=None` (`draw_bl(..., shadow=None)` / `draw_wrapped(..., shadow=None)`). NEVER add a drop shadow when the original text is shadowless.
+
+   * **Only when the original English text visibly has a shadow**, replicate its exact shadow color and pixel offset (e.g., AdventureCraft-style sheets use bottom-left `(-1, +1)` with `#000000` on list pages or `#3C1E2F` on content pages; other packs may use bottom-right `(+1, +1)` or another dark tint).
 
 ## Color System
+
+Always sample and match the exact foreground text, highlight, and (if present) shadow colors directly from the original image (`orig_arr`). The palette below is a reference for AdventureCraft-style dark-UI guidebooks; for parchment or custom-themed packs, use the actual colors sampled from `orig_arr` instead of hardcoding these values.
 
 ### Body Text (Solid Colors, No Gradient)
 
@@ -51,7 +59,7 @@ Match highlights strictly 1-to-1 to the original English words. Never highlight 
 
 * **Hostility & Damage**: `敌对` `#C7625A` (`199, 98, 90`), `被动` `#58A178` (`88, 161, 120`), `中立` `#FFEB9F`, `TNT` / `伤害` `#FF5555`.
 
-### 2-Tone Vertical Gradients (Top Half / Bottom Half, `#3C1E2F` Shadow)
+### 2-Tone Vertical Gradients (Only When Original Text Uses a Gradient)
 
 * **12px Titles & Headers**: `#FFFACF` (top) to `#FFEB9F` (bottom).
 

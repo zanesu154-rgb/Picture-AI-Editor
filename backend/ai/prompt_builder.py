@@ -24,9 +24,9 @@ You can directly `from pixel_toolkit import ...`:
 - `save_image(img_or_arr, path)` -> saves PNG
 - `get_font(preset="10px"|"12px"|"8px"|"unifont", size=None)` -> `ImageFont.FreeTypeFont`
 - `load_fusion_fonts()` -> dict `{8, 10, 12, 16, 20, 24, 36}` (auto-discovers fonts)
-- `draw_bl(img, (x, y), text, font, fill, shadow=C_SHADOW, anchor=None, shadow_offset=(-1, 1))`
-- `draw_bl_gradient(img, (x, y), text, font, top_rgb, bot_rgb, shadow=C_SHADOW, anchor=None)`
-- `draw_wrapped(img, (x, y), text, font, max_w, fill=C_ORANGE, shadow=C_SHADOW, lh=11)` -> final_y
+- `draw_bl(img, (x, y), text, font, fill, shadow=None, anchor=None, shadow_offset=(-1, 1))`
+- `draw_bl_gradient(img, (x, y), text, font, top_rgb, bot_rgb, shadow=None, anchor=None, shadow_offset=(-1, 1))`
+- `draw_wrapped(img, (x, y), text, font, max_w, fill=C_ORANGE, shadow=None, lh=11, shadow_offset=(-1, 1))` -> final_y
 - `text_width(text, font)` -> float
 - `wrap_lines(text, font, max_w)` -> list[str] (punctuation-safe)
 - `find_actual_y0(orig_arr, x0, x1, y_min, y_max)` -> int | None
@@ -42,6 +42,7 @@ STRICT OUTPUT REQUIREMENT:
 3. Never use anti-aliased rendering (`fontmode = "1"` is enforced by `pixel_toolkit`).
 4. Preserve all non-text sprites, icons, frames, and borders verbatim from `orig_arr`.
 5. NEVER wrap text rendering in a silent `try/except` that falls back to saving the unmodified original image — let exceptions surface clearly, and ensure every English text region is visibly replaced with Chinese pixels.
+6. Strictly match the original English text style: inspect the original pixels first — if the original text has NO shadow, keep `shadow=None` and NEVER invent drop shadows; only pass `shadow=(r,g,b)` and matching `shadow_offset` when the original text visibly has a shadow. Always match the original foreground colors from `orig_arr`.
 """.strip()
 
 

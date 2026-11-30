@@ -133,11 +133,11 @@ def draw_bl(
     text: str,
     font: ImageFont.FreeTypeFont,
     fill: tuple[int, ...],
-    shadow: tuple[int, ...] | None = C_SHADOW,
+    shadow: tuple[int, ...] | None = None,
     anchor: str | None = None,
     shadow_offset: tuple[int, int] = (-1, 1),
 ) -> None:
-    """Draw crisp 1-bit pixel text with BOTTOM-LEFT (-1, +1) shadow."""
+    """Draw crisp 1-bit pixel text with optional shadow (shadow=None by default)."""
     d = ImageDraw.Draw(img)
     d.fontmode = "1"
     x, y = int(round(xy[0])), int(round(xy[1]))
@@ -154,11 +154,11 @@ def draw_bl_gradient(
     font: ImageFont.FreeTypeFont,
     top_rgb: tuple[int, int, int],
     bot_rgb: tuple[int, int, int],
-    shadow: tuple[int, ...] | None = C_SHADOW,
+    shadow: tuple[int, ...] | None = None,
     anchor: str | None = None,
     shadow_offset: tuple[int, int] = (-1, 1),
 ) -> None:
-    """Draw 1-bit pixel text with a 2-tone vertical gradient (top half / bottom half) and shadow."""
+    """Draw 1-bit pixel text with a 2-tone vertical gradient (top half / bottom half) and optional shadow."""
     x, y = int(round(xy[0])), int(round(xy[1]))
     if shadow is not None:
         dx, dy = shadow_offset
@@ -221,15 +221,24 @@ def draw_wrapped(
     font: ImageFont.FreeTypeFont,
     max_w: int,
     fill: tuple[int, ...] = C_ORANGE,
-    shadow: tuple[int, ...] | None = C_SHADOW,
+    shadow: tuple[int, ...] | None = None,
     lh: int = 11,
+    shadow_offset: tuple[int, int] = (-1, 1),
 ) -> int:
     """Wrap and draw multi-line 1-bit text with fixed line height (default lh=11). Returns final y."""
     x, y = int(round(xy[0])), int(round(xy[1]))
     lines = wrap_lines(text, font, max_w)
     for idx, line in enumerate(lines):
         if line:
-            draw_bl(img, (x, y + idx * lh), line, font, fill=fill, shadow=shadow)
+            draw_bl(
+                img,
+                (x, y + idx * lh),
+                line,
+                font,
+                fill=fill,
+                shadow=shadow,
+                shadow_offset=shadow_offset,
+            )
     return y + len(lines) * lh
 
 

@@ -21,9 +21,14 @@ def ensure_dirs() -> None:
     for d in (DATA_DIR, FONTS_DIR, SKILLS_DIR, PROJECTS_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
-    # Seed builtin skills on first run
+    # Seed builtin skills on first run, and auto-upgrade unmodified legacy builtin
+    # copies that still contain the old forced-shadow rule.
     if BUILTIN_SKILLS_DIR.exists():
         for src in BUILTIN_SKILLS_DIR.glob("*.md"):
             dst = SKILLS_DIR / src.name
             if not dst.exists():
                 dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            else:
+                existing = dst.read_text(encoding="utf-8", errors="replace")
+                if "4. **Shadow Direction**: Always use **BOTTOM-LEFT" in existing:
+                    dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
