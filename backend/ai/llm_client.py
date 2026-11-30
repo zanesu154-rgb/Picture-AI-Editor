@@ -93,11 +93,29 @@ async def _call_openai(
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError(f"OpenAI 返回空 choices: {str(data)[:500]}")
-    msg = choices[0].get("message", {})
-    content = msg.get("content", "")
+    choice0 = choices[0]
+    msg = choice0.get("message") or {}
+    finish_reason = choice0.get("finish_reason") or "unknown"
+    content = msg.get("content")
     if isinstance(content, list):
-        return "\n".join(p.get("text", "") for p in content if isinstance(p, dict))
-    return str(content)
+        text_out = "\n".join(p.get("text", "") for p in content if isinstance(p, dict)).strip()
+    elif content is None:
+        text_out = ""
+    else:
+        text_out = str(content).strip()
+
+    if not text_out:
+        has_reasoning = bool(msg.get("reasoning_content") or msg.get("reasoning"))
+        if finish_reason == "length" and has_reasoning:
+            raise RuntimeError(
+                f"模型 {profile.model} 在思考阶段耗尽了 max_tokens ({profile.max_tokens})，未能输出最终 Python 代码。"
+                f"请在「API 设置」中调大 max_tokens（建议 16384+）或切换支持视觉的非思考模型。"
+            )
+        raise RuntimeError(
+            f"模型 {profile.model} 返回了空内容（finish_reason={finish_reason}）。"
+            f"请确认该模型支持视觉多模态输入（image_url），或尝试切换为 Gemini / GPT-4o / Claude / Qwen-VL 等视觉模型。"
+        )
+    return text_out
 
 
 async def _call_gemini(

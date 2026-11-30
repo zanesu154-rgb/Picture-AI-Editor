@@ -45,6 +45,18 @@ def execute_localization_script(
     timeout: int = 35,
 ) -> ScriptRunResult:
     """Write and execute a localization Python script in an isolated subprocess."""
+    stripped = (script_code or "").strip()
+    if not stripped or stripped in ("None", "null"):
+        return ScriptRunResult(
+            ok=False,
+            stdout="",
+            stderr="未能从大模型响应中提取到有效的 Python 脚本（脚本为空）。请检查所选视觉模型是否正常返回代码。",
+            output_png_path=None,
+            diff_png_path=None,
+            diff_stats={},
+            audit_issues=[],
+        )
+
     script_path.parent.mkdir(parents=True, exist_ok=True)
     output_png_path.parent.mkdir(parents=True, exist_ok=True)
     script_path.write_text(script_code, encoding="utf-8")
