@@ -140,7 +140,7 @@ export function BedrockModel3D({
   const [detectedLowAlpha, setDetectedLowAlpha] = useState(false);
   const [isolatedBone, setIsolatedBone] = useState<string>('__all__');
   const autoRotateRef = useRef(autoRotateDefault);
-  const orbitRef = useRef({ yaw: 0.35, pitch: 0.22, dist: 38 });
+  const orbitRef = useRef({ yaw: Math.PI + 0.22, pitch: 0.24, dist: 38 });
   const lastGeoIdRef = useRef<string>('');
   const dragRef = useRef<{ x: number; y: number; startX: number; startY: number; button: number } | null>(null);
   const flipAnimRef = useRef<{ start: number; dir: 1 | -1; duration: number } | null>(null);
@@ -331,7 +331,7 @@ export function BedrockModel3D({
     const maxDim = Math.max(size.x, size.y, size.z, 8);
     if (lastGeoIdRef.current !== geometry.identifier) {
       lastGeoIdRef.current = geometry.identifier;
-      orbitRef.current = { yaw: 0.35, pitch: 0.22, dist: maxDim * 2.0 };
+      orbitRef.current = { yaw: Math.PI + 0.22, pitch: 0.24, dist: maxDim * 2.0 };
     }
 
     let raf = 0;
@@ -502,8 +502,8 @@ export function BedrockModel3D({
             </button>
             <button
               onClick={() => {
-                orbitRef.current.yaw = 0.35;
-                orbitRef.current.pitch = 0.22;
+                orbitRef.current.yaw = Math.PI + 0.22;
+                orbitRef.current.pitch = 0.24;
               }}
               className="rounded bg-black/65 p-1.5 text-slate-200 hover:bg-black/85"
               title="重置 3D 视角"

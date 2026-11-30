@@ -232,8 +232,16 @@ def _find_hotspot_menu_data(root_dir: Path) -> dict[str, Any] | None:
     return None
 
 
+_MOB_BONE_NAMES = {
+    "head", "body", "torso", "waist", "neck", "tail",
+    "leftarm", "rightarm", "left_arm", "right_arm",
+    "leftleg", "rightleg", "left_leg", "right_leg",
+    "weapon", "sword", "spear", "lance", "shield", "cape", "wing", "leftwing", "rightwing",
+}
+
+
 def _is_flat_ui_panel_geo(root_dir: Path, geos: dict[str, Any]) -> bool:
-    """Return True if the entity's default geometry is a flat 2D floating UI board (not a 3D spread book)."""
+    """Return True if the entity's default geometry is predominantly a flat 2D floating UI board (not a 3D mob or book)."""
     geo_id = str(geos.get("default") or next(iter(geos.values()), ""))
     if not geo_id:
         return False
@@ -256,15 +264,24 @@ def _is_flat_ui_panel_geo(root_dir: Path, geos: dict[str, Any]) -> bool:
             bnames = {str(b.get("name") or "").lower() for b in bones if isinstance(b, dict)}
             if "page_left" in bnames and "page_right" in bnames:
                 return False
+            # Reject 3D mob rigs (e.g. SoulCraft ash_berserker / ash_lancer)
+            if bnames & _MOB_BONE_NAMES:
+                return False
+            total_cubes = 0
+            flat_cubes = 0
+            has_large_board = False
             for b in bones:
                 if not isinstance(b, dict):
                     continue
                 for c in b.get("cubes") or []:
                     sz = c.get("size") if isinstance(c, dict) else None
                     if isinstance(sz, list) and len(sz) == 3:
-                        if float(sz[2]) == 0.0 and float(sz[0]) >= 16.0 and float(sz[1]) >= 10.0:
-                            return True
-            return False
+                        total_cubes += 1
+                        if float(sz[2]) == 0.0:
+                            flat_cubes += 1
+                            if float(sz[0]) >= 16.0 and float(sz[1]) >= 10.0:
+                                has_large_board = True
+            return has_large_board and total_cubes > 0 and (flat_cubes / total_cubes) >= 0.75
     return False
 
 
@@ -588,7 +605,7 @@ def _extract_flipbook_bundle(
                     _apply_open_book_pose(root_dir, desc, geometry_3d)
                     break
 
-    # Collect page textures (filtering out UI cursor/highlight/empty helpers)
+    # Collect page textures (filtering out UI cursor/highlight/empty/item-icon helpers)
     skip_keys = {"cursor", "cursor_open", "cursor_point", "cursor_pad", "highlight", "keys", "empty", "icon"}
     pages: list[dict[str, Any]] = []
     base_pages: list[dict[str, Any]] = []
@@ -598,11 +615,14 @@ def _extract_flipbook_bundle(
     for tk, tv in textures.items():
         if not isinstance(tv, str) or tk.lower() in skip_keys:
             continue
+        low_k = tk.lower()
+        low_v = tv.lower()
+        # Skip 16x16 inventory item icons (e.g. textures/pu/biomes/items/book_icon)
+        if "/items/" in f"/{low_v}" or low_v.endswith("_icon") or low_v.endswith("/icon"):
+            continue
         tinfo = _resolve_tex_entry(tv, tex_lookup)
         if not tinfo:
             continue
-        low_k = tk.lower()
-        low_v = tv.lower()
         if low_k == "cover" or low_v.endswith("/cover") or low_v.endswith("_cover"):
             cover_texture = tinfo
             continue

@@ -154,6 +154,7 @@ def find_3d_model_for_texture(
             continue
 
         matched_entity_id = str(desc.get("identifier", p.stem))
+        matched_desc = desc
         sibling_textures = {k: _norm_tex(v) for k, v in textures.items() if isinstance(v, str)}
         # Pick matching geometry key, or 'default', or first geometry
         if matched_key in geometries and isinstance(geometries[matched_key], str):
@@ -182,6 +183,13 @@ def find_3d_model_for_texture(
         if isinstance(res.data, dict):
             geo = _extract_full_3d_geo(res.data, matched_geo_id)
             if geo:
+                # Apply open-book animation pose if this attachable/entity has an open/hold/idle book animation
+                try:
+                    from backend.mcbe.interactive_runtime import _apply_open_book_pose
+
+                    _apply_open_book_pose(root_dir, matched_desc, geo)
+                except Exception:
+                    pass
                 return {
                     "entity_id": matched_entity_id,
                     "geometry": geo,
