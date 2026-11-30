@@ -584,6 +584,10 @@ def _apply_open_book_pose(root_dir: Path, desc: dict[str, Any], geometry_3d: dic
                     fl = bone_by_name.get("front_loading")
                     if fl and 150.0 <= fl["rotation"][2] <= 170.0:
                         fl["rotation"][2] = 200.0
+                    # Keep middle_loading slightly IN FRONT of back_loading (-101° = -100° - 1°) so right page matches front_loading's spread
+                    ml = bone_by_name.get("middle_loading")
+                    if ml and 0.0 <= ml["rotation"][2] <= 5.0:
+                        ml["rotation"][2] = -1.0
                     parent_name = z_hinged[0].get("parent")
                     target_root = bone_by_name.get(parent_name) if parent_name else None
                     if target_root and target_root["rotation"] == [0.0, 0.0, 0.0]:
