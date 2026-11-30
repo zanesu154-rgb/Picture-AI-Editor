@@ -124,9 +124,18 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     }
   }, [bundle?.mode, pageIdx, categoryIdx, entryCount, entryIdx, focusState, catCount]);
 
+  const pendingFlipTimerRef = useRef<number | null>(null);
+  const hasDualSpreadFlipBone = Boolean(
+    bundle?.mode === 'flipbook_3d' && bundle.geometry_3d?.bones.some((b) => b.name === 'middle_loading')
+  );
+
   // Mode A directional controls
   const moveLeft = useCallback(() => {
     if (bundle?.mode === 'flipbook_3d') {
+      if (pendingFlipTimerRef.current) {
+        window.clearTimeout(pendingFlipTimerRef.current);
+        pendingFlipTimerRef.current = null;
+      }
       const step = bundle.is_spread ? 2 : 1;
       setFlipPageIdx((i) => {
         const next = Math.max(0, i - step);
@@ -148,6 +157,15 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     if (bundle?.mode === 'flipbook_3d') {
       const step = bundle.is_spread ? 2 : 1;
       const maxIdx = bundle.is_spread ? Math.max(0, flipPages.length - 2) : Math.max(0, flipPages.length - 1);
+      if (hasDualSpreadFlipBone && flipView === '3d') {
+        if (flipPageIdx >= maxIdx || pendingFlipTimerRef.current) return;
+        setFlipTrigger({ dir: 1, seq: Date.now() });
+        pendingFlipTimerRef.current = window.setTimeout(() => {
+          pendingFlipTimerRef.current = null;
+          setFlipPageIdx((i) => Math.min(maxIdx, i + step));
+        }, 345);
+        return;
+      }
       setFlipPageIdx((i) => {
         const next = Math.min(maxIdx, i + step);
         if (next !== i) setFlipTrigger({ dir: 1, seq: Date.now() });
@@ -162,7 +180,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     } else if (focusState === 1 && entryCount > 0) {
       setFocusState(2);
     }
-  }, [bundle?.mode, bundle?.is_spread, flipPages.length, focusState, pageCount, entryCount]);
+  }, [bundle?.mode, bundle?.is_spread, flipPages.length, flipPageIdx, flipView, hasDualSpreadFlipBone, focusState, pageCount, entryCount]);
 
   const moveUp = useCallback(() => {
     if (focusState === 1) {

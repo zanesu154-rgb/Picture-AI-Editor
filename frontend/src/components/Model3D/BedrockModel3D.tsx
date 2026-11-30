@@ -390,7 +390,7 @@ export function BedrockModel3D({
         if (t >= 1) {
           flipAnimRef.current = null;
           if (flipBone && isolatedBone === '__all__') flipBone.group.visible = false;
-          if (zFlipBone) zFlipBone.group.rotation.z = -zFlipBone.baseRot[2] * DEG2RAD;
+          if (zFlipBone && fa.dir === -1) zFlipBone.group.rotation.z = -zFlipBone.baseRot[2] * DEG2RAD;
           if (swingPageBone) swingPageBone.group.rotation.y = -swingPageBone.baseRot[1] * DEG2RAD;
         }
       }
