@@ -73,6 +73,7 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
   const [locale, setLocale] = useState(bundle.default_locale || 'en');
   const [hoveredBtn, setHoveredBtn] = useState<FloatingPanelButton | null>(null);
   const [activeBtns, setActiveBtns] = useState<Record<string, boolean>>({ 'mode:wall': true });
+  const [activeTab, setActiveTab] = useState<number>(0);
   const [alphaBoost, setAlphaBoost] = useState<number>(0); // 0 = auto
   const [lowAlphaDetected, setLowAlphaDetected] = useState(false);
 
@@ -84,9 +85,21 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
     setCurrentKey(homeKey);
     setHistory([]);
     setLocale(bundle.default_locale || 'en');
+    setActiveTab(0);
   }, [homeKey, bundle.default_locale]);
 
   const panel = panels[currentKey] || panels[homeKey];
+
+  const isButtonVisible = useCallback(
+    (btn: FloatingPanelButton) => {
+      if (btn.hidden_default) return false;
+      if (btn.id.startsWith('source:')) return activeTab === 0;
+      if (btn.id.startsWith('pattern:')) return activeTab === 1;
+      if (btn.id.startsWith('weight:')) return activeTab === 2;
+      return true;
+    },
+    [activeTab]
+  );
 
   const texUrl = useCallback(
     (ref: FloatingPanelTexRef | null | undefined) => {
@@ -125,6 +138,7 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
       if (!panels[targetKey] || targetKey === currentKey) return;
       setHistory((prev) => [...prev, currentKey]);
       setCurrentKey(targetKey);
+      setActiveTab(0);
       setHoveredBtn(null);
     },
     [panels, currentKey]
@@ -133,11 +147,15 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
   const goBack = useCallback(() => {
     setHistory((prev) => {
       if (prev.length === 0) {
-        if (currentKey !== homeKey) setCurrentKey(homeKey);
+        if (currentKey !== homeKey) {
+          setCurrentKey(homeKey);
+          setActiveTab(0);
+        }
         return prev;
       }
       const next = prev.slice(0, -1);
       setCurrentKey(prev[prev.length - 1]);
+      setActiveTab(0);
       setHoveredBtn(null);
       return next;
     });
@@ -145,6 +163,11 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
 
   const handleButtonActivate = useCallback(
     (btn: FloatingPanelButton) => {
+      // Handle in-panel numeric tabs (e.g. palette tab:0 / tab:1 / tab:2)
+      if (/^tab:\d+$/.test(btn.id)) {
+        setActiveTab(Number(btn.id.split(':')[1]));
+        return;
+      }
       if (btn.target_panel && panels[btn.target_panel]) {
         if (btn.id === 'back' && history.length > 0) {
           goBack();
@@ -153,12 +176,13 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
         }
         return;
       }
-      // Toggle visual active state (radio behavior for mode:*, toggle for others)
+      // Toggle visual active state (radio behavior for mode:*/source:*/pattern:*/weight:*, toggle for others)
       setActiveBtns((prev) => {
         const next = { ...prev };
-        if (btn.id.startsWith('mode:')) {
+        const radioPrefix = ['mode:', 'source:', 'pattern:', 'weight:'].find((p) => btn.id.startsWith(p));
+        if (radioPrefix) {
           for (const k of Object.keys(next)) {
-            if (k.startsWith('mode:')) delete next[k];
+            if (k.startsWith(radioPrefix)) delete next[k];
           }
           next[btn.id] = true;
         } else {
@@ -209,9 +233,10 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
 
     // 2. Buttons (tiles)
     for (const btn of panel.buttons) {
-      if (btn.hidden_default) continue;
+      if (!isButtonVisible(btn)) continue;
       const isHover = hoveredBtn?.id === btn.id;
-      const isOn = Boolean(activeBtns[btn.id]);
+      const isTabActive = /^tab:\d+$/.test(btn.id) && Number(btn.id.split(':')[1]) === activeTab;
+      const isOn = isTabActive || Boolean(activeBtns[btn.id]);
       drawSprite(baseCanvas, btn.uv_normal, btn.x, btn.y, btn.w, btn.h);
       if (isOn && btn.uv_on) {
         drawSprite(baseCanvas, btn.uv_on, btn.x, btn.y, btn.w, btn.h);
@@ -236,7 +261,7 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
       const src = dec.is_text_pass ? langCanvas : baseCanvas;
       drawSprite(src, dec.uv, dec.x, dec.y, dec.w, dec.h);
     }
-  }, [panel, baseCanvas, langCanvas, hoveredBtn, activeBtns]);
+  }, [panel, baseCanvas, langCanvas, hoveredBtn, activeBtns, activeTab, isButtonVisible]);
 
   const hitTestButton = (e: React.MouseEvent<HTMLCanvasElement>): FloatingPanelButton | null => {
     if (!panel || !canvasRef.current) return null;
@@ -245,7 +270,7 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
     const py = ((e.clientY - rect.top) / Math.max(1, rect.height)) * panel.height;
     for (let i = panel.buttons.length - 1; i >= 0; i--) {
       const b = panel.buttons[i];
-      if (b.hidden_default) continue;
+      if (!isButtonVisible(b)) continue;
       if (px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h) {
         return b;
       }

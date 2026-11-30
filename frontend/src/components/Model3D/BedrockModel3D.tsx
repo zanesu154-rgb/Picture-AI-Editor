@@ -6,6 +6,10 @@ import { BedrockGeo3D } from '../../api/client';
 interface Props {
   geometry: BedrockGeo3D;
   textureUrl: string;
+  /** Optional per-bone texture URL overrides (e.g. cover, page_left, page_left_ink, page_right, page_right_ink) */
+  boneTextureUrls?: Record<string, string>;
+  /** Incrementing trigger to play a 3D page-flip animation (dir: 1 = next, -1 = prev) */
+  flipTrigger?: { dir: 1 | -1; seq: number } | null;
   height?: number;
   autoRotateDefault?: boolean;
   embedded?: boolean;
@@ -121,6 +125,8 @@ function buildCubeMesh(
 export function BedrockModel3D({
   geometry,
   textureUrl,
+  boneTextureUrls,
+  flipTrigger,
   height = 460,
   autoRotateDefault = true,
   embedded = false,
@@ -137,8 +143,10 @@ export function BedrockModel3D({
   const orbitRef = useRef({ yaw: 0.35, pitch: 0.22, dist: 38 });
   const lastGeoIdRef = useRef<string>('');
   const dragRef = useRef<{ x: number; y: number; startX: number; startY: number; button: number } | null>(null);
+  const flipAnimRef = useRef<{ start: number; dir: 1 | -1; duration: number } | null>(null);
 
   const visibleBoneNames = geometry.bones.filter((b) => b.cubes.length > 0).map((b) => b.name);
+  const boneTexKey = boneTextureUrls ? JSON.stringify(boneTextureUrls) : '';
 
   useEffect(() => {
     autoRotateRef.current = autoRotate;
@@ -147,6 +155,12 @@ export function BedrockModel3D({
   useEffect(() => {
     setIsolatedBone('__all__');
   }, [geometry.identifier]);
+
+  useEffect(() => {
+    if (flipTrigger && flipTrigger.seq > 0) {
+      flipAnimRef.current = { start: performance.now(), dir: flipTrigger.dir, duration: 340 };
+    }
+  }, [flipTrigger]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -168,91 +182,98 @@ export function BedrockModel3D({
     dir1.position.set(20, 40, 30);
     scene.add(dir1);
 
-    const material = unlitEmissive
-      ? new THREE.MeshBasicMaterial({
-          transparent: true,
-          alphaTest: 0.01,
-          side: THREE.DoubleSide,
-        })
-      : new THREE.MeshLambertMaterial({
-          transparent: true,
-          alphaTest: 0.01,
-          side: THREE.DoubleSide,
-        });
-
-    // Load texture via Image + offscreen canvas so we can auto-compensate low-alpha UI textures (e.g. eb_panel_menu).
-    // IMPORTANT: create THREE.CanvasTexture *after* img.onload with final dimensions so WebGL2 texStorage2D matches.
     let disposed = false;
-    let activeTex: THREE.Texture | null = null;
-    const applyTex = (tex: THREE.Texture) => {
-      if (disposed) {
-        tex.dispose();
-        return;
-      }
-      tex.magFilter = THREE.NearestFilter;
-      tex.minFilter = THREE.NearestFilter;
-      tex.generateMipmaps = false;
-      tex.colorSpace = THREE.SRGBColorSpace;
-      tex.needsUpdate = true;
-      if (activeTex) activeTex.dispose();
-      activeTex = tex;
-      material.map = tex;
-      material.needsUpdate = true;
-    };
+    const createdTextures: THREE.Texture[] = [];
+    const materialsByUrl = new Map<string, THREE.MeshBasicMaterial | THREE.MeshLambertMaterial>();
 
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      if (disposed) return;
-      try {
-        const c = document.createElement('canvas');
-        c.width = img.naturalWidth || 1;
-        c.height = img.naturalHeight || 1;
-        const ctx = c.getContext('2d', { willReadFrequently: true });
-        if (!ctx) return;
-        ctx.drawImage(img, 0, 0);
+    const getMaterialForUrl = (url: string): THREE.MeshBasicMaterial | THREE.MeshLambertMaterial => {
+      const existing = materialsByUrl.get(url);
+      if (existing) return existing;
+      const mat = unlitEmissive
+        ? new THREE.MeshBasicMaterial({
+            transparent: true,
+            alphaTest: 0.01,
+            side: THREE.DoubleSide,
+          })
+        : new THREE.MeshLambertMaterial({
+            transparent: true,
+            alphaTest: 0.01,
+            side: THREE.DoubleSide,
+          });
+      materialsByUrl.set(url, mat);
 
-        const idata = ctx.getImageData(0, 0, c.width, c.height);
-        const d = idata.data;
-        let nonZeroCount = 0;
-        let alphaSum = 0;
-        for (let i = 3; i < d.length; i += 4) {
-          if (d[i] > 2) {
-            nonZeroCount++;
-            alphaSum += d[i];
-          }
+      const applyTex = (tex: THREE.Texture) => {
+        if (disposed) {
+          tex.dispose();
+          return;
         }
-        const avgAlpha = nonZeroCount > 0 ? alphaSum / nonZeroCount : 255;
-        const isLowAlpha = avgAlpha < 135;
-        setDetectedLowAlpha(isLowAlpha);
+        tex.magFilter = THREE.NearestFilter;
+        tex.minFilter = THREE.NearestFilter;
+        tex.generateMipmaps = false;
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.needsUpdate = true;
+        createdTextures.push(tex);
+        mat.map = tex;
+        mat.needsUpdate = true;
+      };
 
-        const effectiveBoost =
-          alphaBoost > 0 ? alphaBoost : isLowAlpha ? Math.min(8, 255 / Math.max(16, avgAlpha)) : 1;
-        if (effectiveBoost > 1.05) {
-          for (let i = 0; i < d.length; i += 4) {
-            if (d[i + 3] > 2) {
-              d[i + 3] = Math.min(255, Math.round(d[i + 3] * effectiveBoost));
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        if (disposed) return;
+        try {
+          const c = document.createElement('canvas');
+          c.width = img.naturalWidth || 1;
+          c.height = img.naturalHeight || 1;
+          const ctx = c.getContext('2d', { willReadFrequently: true });
+          if (!ctx) return;
+          ctx.drawImage(img, 0, 0);
+
+          const idata = ctx.getImageData(0, 0, c.width, c.height);
+          const d = idata.data;
+          let nonZeroCount = 0;
+          let alphaSum = 0;
+          for (let i = 3; i < d.length; i += 4) {
+            if (d[i] > 2) {
+              nonZeroCount++;
+              alphaSum += d[i];
             }
           }
-          ctx.putImageData(idata, 0, 0);
-        }
+          const avgAlpha = nonZeroCount > 0 ? alphaSum / nonZeroCount : 255;
+          const isLowAlpha = avgAlpha < 135;
+          if (isLowAlpha) setDetectedLowAlpha(true);
 
-        applyTex(new THREE.CanvasTexture(c));
-      } catch {
-        // Fallback to direct TextureLoader if canvas getImageData is blocked
+          const effectiveBoost =
+            alphaBoost > 0 ? alphaBoost : isLowAlpha ? Math.min(8, 255 / Math.max(16, avgAlpha)) : 1;
+          if (effectiveBoost > 1.05) {
+            for (let i = 0; i < d.length; i += 4) {
+              if (d[i + 3] > 2) {
+                d[i + 3] = Math.min(255, Math.round(d[i + 3] * effectiveBoost));
+              }
+            }
+            ctx.putImageData(idata, 0, 0);
+          }
+
+          applyTex(new THREE.CanvasTexture(c));
+        } catch {
+          const loader = new THREE.TextureLoader();
+          applyTex(loader.load(url));
+        }
+      };
+      img.onerror = () => {
+        if (disposed) return;
         const loader = new THREE.TextureLoader();
-        applyTex(loader.load(textureUrl));
-      }
+        applyTex(loader.load(url));
+      };
+      img.src = url;
+      return mat;
     };
-    img.onerror = () => {
-      if (disposed) return;
-      const loader = new THREE.TextureLoader();
-      applyTex(loader.load(textureUrl));
-    };
-    img.src = textureUrl;
 
     const rootGroup = new THREE.Group();
-    const boneGroups = new Map<string, { group: THREE.Group; pivot: [number, number, number] }>();
+    const boneGroups = new Map<
+      string,
+      { group: THREE.Group; pivot: [number, number, number]; baseRot: [number, number, number] }
+    >();
 
     for (const bone of geometry.bones) {
       const grp = new THREE.Group();
@@ -263,7 +284,7 @@ export function BedrockModel3D({
         -bone.rotation[1] * DEG2RAD,
         -bone.rotation[2] * DEG2RAD
       );
-      boneGroups.set(bone.name, { group: grp, pivot: bone.pivot });
+      boneGroups.set(bone.name, { group: grp, pivot: bone.pivot, baseRot: [...bone.rotation] });
     }
 
     for (const bone of geometry.bones) {
@@ -282,11 +303,22 @@ export function BedrockModel3D({
       }
 
       if (isolatedBone === '__all__' || isolatedBone === bone.name) {
+        const boneUrl = (boneTextureUrls && boneTextureUrls[bone.name]) || textureUrl;
+        const mat = getMaterialForUrl(boneUrl);
         for (const cube of bone.cubes) {
-          entry.group.add(buildCubeMesh(cube, geometry.texture_width, geometry.texture_height, material, bone.pivot));
+          entry.group.add(buildCubeMesh(cube, geometry.texture_width, geometry.texture_height, mat, bone.pivot));
         }
       }
     }
+
+    // Hide dedicated flip-page bone while idle so it doesn't overlap the open spread
+    const flipBone = boneGroups.get('flip');
+    if (flipBone && isolatedBone === '__all__') {
+      flipBone.group.visible = false;
+    }
+
+    // Pick secondary page bone for books without a dedicated 'flip' bone (e.g. SoulCraft page1/page2)
+    const swingPageBone = !flipBone ? boneGroups.get('page1') || boneGroups.get('page2') || boneGroups.get('page') : null;
 
     const box = new THREE.Box3().setFromObject(rootGroup);
     const center = new THREE.Vector3();
@@ -303,10 +335,37 @@ export function BedrockModel3D({
     }
 
     let raf = 0;
-    const animate = () => {
+    const animate = (now: number) => {
       if (autoRotateRef.current && !dragRef.current) {
         orbitRef.current.yaw += 0.008;
       }
+
+      // Real-time 3D page-flip bone animation
+      const fa = flipAnimRef.current;
+      if (fa) {
+        const t = Math.min(1, (now - fa.start) / fa.duration);
+        // Cubic ease-in-out
+        const ease = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+        if (flipBone) {
+          flipBone.group.visible = t < 1;
+          const startDeg = fa.dir === 1 ? -12 : 168;
+          const endDeg = fa.dir === 1 ? 168 : -12;
+          const deg = startDeg + (endDeg - startDeg) * ease;
+          flipBone.group.rotation.y = -deg * DEG2RAD;
+        } else if (swingPageBone) {
+          const swingDeg = Math.sin(ease * Math.PI) * 140 * fa.dir;
+          swingPageBone.group.rotation.y = -(swingPageBone.baseRot[1] + swingDeg) * DEG2RAD;
+        } else {
+          rootGroup.rotation.y = Math.sin(ease * Math.PI) * 0.22 * fa.dir;
+        }
+        if (t >= 1) {
+          flipAnimRef.current = null;
+          if (flipBone && isolatedBone === '__all__') flipBone.group.visible = false;
+          if (swingPageBone) swingPageBone.group.rotation.y = -swingPageBone.baseRot[1] * DEG2RAD;
+          rootGroup.rotation.y = 0;
+        }
+      }
+
       const { yaw, pitch, dist } = orbitRef.current;
       const clampedPitch = Math.max(-1.4, Math.min(1.4, pitch));
       camera.position.set(
@@ -334,11 +393,11 @@ export function BedrockModel3D({
       disposed = true;
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', onResize);
-      if (activeTex) activeTex.dispose();
-      material.dispose();
+      createdTextures.forEach((t) => t.dispose());
+      materialsByUrl.forEach((m) => m.dispose());
       renderer.dispose();
     };
-  }, [geometry, textureUrl, height, embedded, unlitEmissive, alphaBoost, isolatedBone]);
+  }, [geometry, textureUrl, boneTexKey, height, embedded, unlitEmissive, alphaBoost, isolatedBone]);
 
   return (
     <div

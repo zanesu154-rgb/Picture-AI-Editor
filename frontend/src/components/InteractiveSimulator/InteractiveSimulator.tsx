@@ -49,6 +49,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
   const [flipLocale, setFlipLocale] = useState('default');
   const [flipPageIdx, setFlipPageIdx] = useState(0);
   const [flipView, setFlipView] = useState<'3d' | '2d'>('3d');
+  const [flipTrigger, setFlipTrigger] = useState<{ dir: 1 | -1; seq: number } | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
@@ -126,7 +127,12 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
   // Mode A directional controls
   const moveLeft = useCallback(() => {
     if (bundle?.mode === 'flipbook_3d') {
-      setFlipPageIdx((i) => Math.max(0, i - 1));
+      const step = bundle.is_spread ? 2 : 1;
+      setFlipPageIdx((i) => {
+        const next = Math.max(0, i - step);
+        if (next !== i) setFlipTrigger({ dir: -1, seq: Date.now() });
+        return next;
+      });
       return;
     }
     if (focusState === 0) {
@@ -136,11 +142,17 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     } else {
       setFocusState((f) => Math.max(0, f - 1));
     }
-  }, [bundle?.mode, focusState, pageCount]);
+  }, [bundle?.mode, bundle?.is_spread, focusState, pageCount]);
 
   const moveRight = useCallback(() => {
     if (bundle?.mode === 'flipbook_3d') {
-      setFlipPageIdx((i) => Math.min(Math.max(0, flipPages.length - 1), i + 1));
+      const step = bundle.is_spread ? 2 : 1;
+      const maxIdx = bundle.is_spread ? Math.max(0, flipPages.length - 2) : Math.max(0, flipPages.length - 1);
+      setFlipPageIdx((i) => {
+        const next = Math.min(maxIdx, i + step);
+        if (next !== i) setFlipTrigger({ dir: 1, seq: Date.now() });
+        return next;
+      });
       return;
     }
     if (focusState === 0) {
@@ -150,7 +162,7 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
     } else if (focusState === 1 && entryCount > 0) {
       setFocusState(2);
     }
-  }, [bundle?.mode, flipPages.length, focusState, pageCount, entryCount]);
+  }, [bundle?.mode, bundle?.is_spread, flipPages.length, focusState, pageCount, entryCount]);
 
   const moveUp = useCallback(() => {
     if (focusState === 1) {
@@ -684,6 +696,41 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
                       key={bundle.geometry_3d.identifier}
                       geometry={bundle.geometry_3d}
                       textureUrl={curFlipTexUrl}
+                      boneTextureUrls={(() => {
+                        if (!bundle.is_spread) return undefined;
+                        const pageUrl = (p: typeof currentFlipPage | undefined) =>
+                          p
+                            ? useLocalized && p.active_version_id
+                              ? api.versionImageUrl(projectId, p.texture_id, p.active_version_id)
+                              : api.originalImageUrl(projectId, p.texture_id)
+                            : curFlipTexUrl;
+                        const leftIdx = flipPageIdx;
+                        const rightIdx = Math.min(flipPages.length - 1, flipPageIdx + 1);
+                        const leftInk = pageUrl(flipPages[leftIdx]);
+                        const rightInk = pageUrl(flipPages[rightIdx]);
+                        const baseList = bundle.base_pages || [];
+                        const leftBase = baseList[leftIdx] ? pageUrl(baseList[leftIdx]) : leftInk;
+                        const rightBase = baseList[rightIdx] ? pageUrl(baseList[rightIdx]) : rightInk;
+                        const cov = bundle.cover_texture
+                          ? useLocalized && bundle.cover_texture.active_version_id
+                            ? api.versionImageUrl(projectId, bundle.cover_texture.id, bundle.cover_texture.active_version_id)
+                            : api.originalImageUrl(projectId, bundle.cover_texture.id)
+                          : leftBase;
+                        return {
+                          left_half: cov,
+                          right_half: cov,
+                          spine: cov,
+                          page_left: leftBase,
+                          page_left_ink: leftInk,
+                          page_right: rightBase,
+                          page_right_ink: rightInk,
+                          flip_front: rightBase,
+                          flip_front_ink: rightInk,
+                          flip_back: leftBase,
+                          flip_back_ink: leftInk,
+                        };
+                      })()}
+                      flipTrigger={flipTrigger}
                       height={470}
                       autoRotateDefault={false}
                       onLeftClick={moveLeft}

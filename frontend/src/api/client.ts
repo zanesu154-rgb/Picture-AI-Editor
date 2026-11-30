@@ -243,6 +243,9 @@ export interface InteractiveGuidebookBundle {
   // flipbook_3d fields
   geometry_3d?: BedrockGeo3D | null;
   pages?: FlipbookPage[];
+  base_pages?: FlipbookPage[];
+  cover_texture?: FloatingPanelTexRef | null;
+  is_spread?: boolean;
   locales?: string[];
   default_locale?: string;
   // floating_panel fields

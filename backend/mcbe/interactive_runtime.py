@@ -462,6 +462,8 @@ def _extract_flipbook_bundle(
     # Collect page textures (filtering out UI cursor/highlight/empty helpers)
     skip_keys = {"cursor", "cursor_open", "cursor_point", "cursor_pad", "highlight", "keys", "empty", "icon"}
     pages: list[dict[str, Any]] = []
+    base_pages: list[dict[str, Any]] = []
+    cover_texture: dict[str, Any] | None = None
     locales_found: set[str] = set()
 
     for tk, tv in textures.items():
@@ -470,27 +472,41 @@ def _extract_flipbook_bundle(
         tinfo = _resolve_tex_entry(tv, tex_lookup)
         if not tinfo:
             continue
+        low_k = tk.lower()
+        low_v = tv.lower()
+        if low_k == "cover" or low_v.endswith("/cover") or low_v.endswith("_cover"):
+            cover_texture = tinfo
+            continue
         parts = tinfo["pack_rel_path"].lower().split("/")
         locale = "default"
         for seg in parts[:-1]:
             if seg in _KNOWN_LOCALES:
                 locale = seg
                 break
-        locales_found.add(locale)
-        pages.append(
-            {
-                "key": tk,
-                "label": Path(tinfo["pack_rel_path"]).stem,
-                "texture_id": tinfo["id"],
-                "pack_rel_path": tinfo["pack_rel_path"],
-                "width": tinfo["width"],
-                "height": tinfo["height"],
-                "active_version_id": tinfo.get("active_version_id"),
-                "locale": locale,
-            }
-        )
+        is_base_layer = "/base/" in f"/{tinfo['pack_rel_path'].lower()}" or re.match(r"^base\d+$", low_k) is not None
+        entry = {
+            "key": tk,
+            "label": Path(tinfo["pack_rel_path"]).stem,
+            "texture_id": tinfo["id"],
+            "pack_rel_path": tinfo["pack_rel_path"],
+            "width": tinfo["width"],
+            "height": tinfo["height"],
+            "active_version_id": tinfo.get("active_version_id"),
+            "locale": locale,
+        }
+        if is_base_layer:
+            base_pages.append(entry)
+        else:
+            locales_found.add(locale)
+            pages.append(entry)
+
+    if not pages and base_pages:
+        pages = base_pages
+        base_pages = []
+        locales_found.add("default")
 
     pages.sort(key=lambda x: (x["locale"], _natural_key(x["label"]), _natural_key(x["key"])))
+    base_pages.sort(key=lambda x: (_natural_key(x["label"]), _natural_key(x["key"])))
     locales_sorted = sorted(locales_found)
     # Prefer English or Chinese or default as initial locale
     default_locale = (
@@ -498,11 +514,17 @@ def _extract_flipbook_bundle(
         else ("zh" if "zh" in locales_found else ("default" if "default" in locales_found else (locales_sorted[0] if locales_sorted else "default")))
     )
 
+    bone_names = {b["name"] for b in (geometry_3d.get("bones") or [])} if geometry_3d else set()
+    is_spread = "page_left" in bone_names and "page_right" in bone_names
+
     return {
         "mode": "flipbook_3d",
         "identifier": ident,
         "geometry_3d": geometry_3d,
         "pages": pages,
+        "base_pages": base_pages,
+        "cover_texture": cover_texture,
+        "is_spread": is_spread,
         "locales": locales_sorted,
         "default_locale": default_locale,
     }
@@ -674,9 +696,9 @@ def _extract_floating_panel_bundle(
                 }
             )
 
-        # Extract static on-board decor sprites (skip floating tooltips outside board bounds & overlapping state-switched copies)
+        # Extract static on-board decor sprites (skip floating tooltips outside board bounds & overlapping state descriptions)
         banners_set = set(pdef.get("banners") or [])
-        seen_decor_pos: set[tuple[int, int, int, int]] = set()
+        kept_boxes: list[tuple[float, float, float, float]] = []
         decors_out: list[dict[str, Any]] = []
         for bname, bobj in bones_by_name.items():
             if not bname.startswith("decor_"):
@@ -703,10 +725,18 @@ def _extract_floating_panel_bundle(
             # Keep only elements that lie inside the panel board (skip above-board floating tooltips)
             if py < -2 or py + ph > height + 4 or px < -2 or px + pw > width + 4:
                 continue
-            pos_key = (round(px), round(py), round(pw), round(ph))
-            if pos_key in seen_decor_pos:
+            # Skip state-switched descriptions that overlap an already-kept decor box by > 30%
+            overlaps = False
+            area_cur = max(1.0, pw * ph)
+            for kx, ky, kw, kh in kept_boxes:
+                ix = max(0.0, min(px + pw, kx + kw) - max(px, kx))
+                iy = max(0.0, min(py + ph, ky + kh) - max(py, ky))
+                if ix * iy > 0.30 * min(area_cur, max(1.0, kw * kh)):
+                    overlaps = True
+                    break
+            if overlaps:
                 continue
-            seen_decor_pos.add(pos_key)
+            kept_boxes.append((px, py, pw, ph))
             decors_out.append(
                 {
                     "name": bname,
