@@ -232,6 +232,63 @@ def _find_hotspot_menu_data(root_dir: Path) -> dict[str, Any] | None:
     return None
 
 
+def _is_flat_ui_panel_geo(root_dir: Path, geos: dict[str, Any]) -> bool:
+    """Return True if the entity's default geometry is a flat 2D floating UI board (not a 3D spread book)."""
+    geo_id = str(geos.get("default") or next(iter(geos.values()), ""))
+    if not geo_id:
+        return False
+    for p in root_dir.rglob("*.json"):
+        rel = p.relative_to(root_dir).as_posix().lower()
+        if "/models/" not in f"/{rel}" and not rel.startswith("models/"):
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        if geo_id not in txt:
+            continue
+        res = parse_jsonc(txt)
+        if not isinstance(res.data, dict) or not isinstance(res.data.get("minecraft:geometry"), list):
+            continue
+        for g in res.data["minecraft:geometry"]:
+            if not isinstance(g, dict):
+                continue
+            if str((g.get("description") or {}).get("identifier") or "") != geo_id:
+                continue
+            bones = g.get("bones") or []
+            bnames = {str(b.get("name") or "").lower() for b in bones if isinstance(b, dict)}
+            if "page_left" in bnames and "page_right" in bnames:
+                return False
+            for b in bones:
+                if not isinstance(b, dict):
+                    continue
+                for c in b.get("cubes") or []:
+                    sz = c.get("size") if isinstance(c, dict) else None
+                    if isinstance(sz, list) and len(sz) == 3:
+                        if float(sz[2]) == 0.0 and float(sz[0]) >= 16.0 and float(sz[1]) >= 10.0:
+                            return True
+            return False
+    return False
+
+
+def _has_ui_box_at(img_path: Path | None, x: float, y: float, w: float, h: float) -> bool:
+    """Detect whether a page PNG actually draws a UI value box at (x, y, w, h) via border pixel contrast."""
+    if not img_path or not img_path.exists():
+        return True
+    try:
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(img_path) as im:
+            arr = np.array(im.convert("RGBA"), dtype=np.float32)
+        ih, iw = arr.shape[:2]
+        x0, y0 = max(0, int(x) - 4), max(0, int(y) - 4)
+        x1, y1 = min(iw, int(x + w) + 4), min(ih, int(y + h) + 4)
+        if x1 <= x0 or y1 <= y0:
+            return False
+        patch = arr[y0:y1, x0:x1, :3]
+        return float(patch.std()) >= 9.0
+    except Exception:
+        return True
+
+
 def _find_candidate_guidebooks(root_dir: Path) -> list[dict[str, Any]]:
     """Find ALL interactive guidebooks (UI-layer attachables, floating panel menus, and 3D flipbooks)."""
     found: list[tuple[int, dict[str, Any]]] = []
@@ -323,6 +380,13 @@ def _find_candidate_guidebooks(root_dir: Path) -> list[dict[str, Any]]:
             seen_ids.add(ident)
             score = 200 + len(rcs) + len(texs)
             found.append((score, {"mode": "ui_layers", "desc": desc}))
+            continue
+
+        # Type C3: Generic multi-RenderController flat floating panel entity (pure RP fallback for unknown menus)
+        if not is_attach and len(rcs) >= 2 and len(texs) >= 2 and _is_flat_ui_panel_geo(root_dir, geos):
+            seen_ids.add(ident)
+            score = 180 + len(rcs) + min(50, len(texs))
+            found.append((score, {"mode": "floating_panel", "desc": desc, "generic_rp_panel": True}))
             continue
 
         # Type B: 3D Entity or Attachable Flip-Page Book (e.g., More Biomes, SoulCraft, BaDiErQi, QingSongJianZao, ZaiJuGongFang)
@@ -845,6 +909,7 @@ def _extract_floating_panel_bundle(
 
 
 def _extract_hotspot_panel_bundle(
+    root_dir: Path,
     desc: dict[str, Any],
     hotspot_def: dict[str, Any],
     tex_lookup: dict[str, dict[str, Any]],
@@ -1004,29 +1069,73 @@ def _extract_hotspot_panel_bundle(
                 buttons.append(bp)
             if bn:
                 buttons.append(bn)
+            page_img_path = (root_dir / base_tex["pack_rel_path"]) if (base_tex and base_tex.get("pack_rel_path")) else None
             for row_i in range(7):
+                b_val = _hs_btn(38 + row_i, f"val:v{row_i}", None)
+                if not b_val:
+                    continue
+                if not _has_ui_box_at(page_img_path, b_val["x"], b_val["y"], b_val["w"], b_val["h"]):
+                    continue
                 b_dec = _hs_btn(24 + row_i, f"dec:v{row_i}", None)
                 b_inc = _hs_btn(31 + row_i, f"inc:v{row_i}", None)
-                b_val = _hs_btn(38 + row_i, f"val:v{row_i}", None)
                 if b_dec:
                     buttons.append(b_dec)
                 if b_inc:
                     buttons.append(b_inc)
-                if b_val:
-                    buttons.append(b_val)
-                    if all_values:
-                        dynamic_slots.append(
-                            {
-                                "id": f"v{row_i}",
-                                "x": b_val["x"],
-                                "y": b_val["y"],
-                                "w": b_val["w"],
-                                "h": b_val["h"],
-                                "kind": "value",
-                                "options": all_values,
-                                "default_idx": row_i % len(all_values),
-                            }
-                        )
+                buttons.append(b_val)
+                if all_values:
+                    dynamic_slots.append(
+                        {
+                            "id": f"v{row_i}",
+                            "x": b_val["x"],
+                            "y": b_val["y"],
+                            "w": b_val["w"],
+                            "h": b_val["h"],
+                            "kind": "value",
+                            "options": all_values,
+                            "default_idx": row_i % len(all_values),
+                        }
+                    )
+        # Home page: big preview (tb) + 4 status/option rows (v0..v3) on the right
+        elif pkey == home_key:
+            if all_thumbs:
+                dynamic_slots.append(
+                    {
+                        "id": "tb",
+                        "x": 248.0,
+                        "y": 144.0,
+                        "w": 300.0,
+                        "h": 300.0,
+                        "kind": "thumb",
+                        "options": all_thumbs,
+                        "default_idx": 0,
+                    }
+                )
+            for row_i in range(4):
+                b_val = _hs_btn(38 + row_i, f"val:v{row_i}", None)
+                if not b_val:
+                    continue
+                if row_i >= 2:
+                    b_dec = _hs_btn(24 + row_i, f"dec:v{row_i}", None)
+                    b_inc = _hs_btn(31 + row_i, f"inc:v{row_i}", None)
+                    if b_dec:
+                        buttons.append(b_dec)
+                    if b_inc:
+                        buttons.append(b_inc)
+                buttons.append(b_val)
+                if all_values:
+                    dynamic_slots.append(
+                        {
+                            "id": f"v{row_i}",
+                            "x": b_val["x"],
+                            "y": b_val["y"],
+                            "w": b_val["w"],
+                            "h": b_val["h"],
+                            "kind": "value",
+                            "options": all_values,
+                            "default_idx": row_i % len(all_values),
+                        }
+                    )
         # Detail page: big thumbnail preview (tb) + back button
         elif pkey == "detail":
             bb = _hs_btn(23, "back", home_key)
@@ -1071,6 +1180,219 @@ def _extract_hotspot_panel_bundle(
     }
 
 
+def _extract_generic_rp_panel_bundle(
+    root_dir: Path,
+    desc: dict[str, Any],
+    tex_lookup: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Pure-RP fallback extractor for ANY unknown multi-RenderController flat floating panel entity.
+
+    Reads only standard Bedrock RP `.geo.json` + `render_controllers` (no pack-specific scripts required):
+    - Main largest flat cube becomes the panel board (`bg` / `board`) with page selector for its texture array.
+    - Sub-bones driven by other RenderControllers become clickable `dynamic_slots` with texture cyclers.
+    """
+    ident = str(desc.get("identifier", "floating_panel"))
+    texs = desc.get("textures") or {}
+    geos = desc.get("geometry") or {}
+    geo_id = str(geos.get("default") or next(iter(geos.values()), ""))
+    if not geo_id:
+        return None
+
+    # Load geometry & render controllers
+    gobj: dict[str, Any] | None = None
+    rc_defs: dict[str, dict[str, Any]] = {}
+    for p in root_dir.rglob("*.json"):
+        rel = p.relative_to(root_dir).as_posix().lower()
+        if ("/models/" in f"/{rel}" or rel.startswith("models/")) and gobj is None:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            if geo_id in txt:
+                res = parse_jsonc(txt)
+                if isinstance(res.data, dict) and isinstance(res.data.get("minecraft:geometry"), list):
+                    for g in res.data["minecraft:geometry"]:
+                        if isinstance(g, dict) and str((g.get("description") or {}).get("identifier") or "") == geo_id:
+                            gobj = g
+                            break
+        elif "/render_controllers/" in f"/{rel}" or rel.startswith("render_controllers/"):
+            res = parse_jsonc(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(res.data, dict) and isinstance(res.data.get("render_controllers"), dict):
+                rc_defs.update(res.data["render_controllers"])
+
+    if not gobj:
+        return None
+
+    gdesc = gobj.get("description") or {}
+    tex_w = int(gdesc.get("texture_width") or 1024)
+    tex_h = int(gdesc.get("texture_height") or 640)
+    bones = [b for b in (gobj.get("bones") or []) if isinstance(b, dict) and b.get("name")]
+    bones_by_name = {str(b["name"]): b for b in bones}
+
+    # Find largest flat cube as main board
+    board_name = ""
+    board_cube: dict[str, Any] | None = None
+    best_area = 0.0
+    for b in bones:
+        bname = str(b["name"])
+        if any(skip in bname.lower() for skip in ("shadow", "back", "glass", "hov", "cursor")):
+            continue
+        for c in b.get("cubes") or []:
+            sz = c.get("size") if isinstance(c, dict) else None
+            if isinstance(sz, list) and len(sz) == 3 and float(sz[2]) == 0.0:
+                area = abs(float(sz[0]) * float(sz[1]))
+                if area > best_area:
+                    best_area = area
+                    board_name = bname
+                    board_cube = c
+
+    if not board_cube:
+        return None
+
+    bo = board_cube.get("origin") or [0, 0, 0]
+    bs = board_cube.get("size") or [1, 1, 0]
+    bx, by = float(bo[0]), float(bo[1])
+    bw, bh = max(0.001, float(bs[0])), max(0.001, float(bs[1]))
+    board_uv = _cube_north_uv(board_cube) or [0.0, 0.0, float(tex_w), float(tex_h)]
+    width = max(64, int(round(board_uv[2])))
+    height = max(64, int(round(board_uv[3])))
+
+    def _resolve_rc_tex_list(rc: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        # First check arrays.textures
+        arrs = (rc.get("arrays") or {}).get("textures") or {}
+        if isinstance(arrs, dict):
+            for arr_vals in arrs.values():
+                if isinstance(arr_vals, list):
+                    for tv in arr_vals:
+                        tk = str(tv).split(".", 1)[-1]
+                        tpath = texs.get(tk)
+                        if isinstance(tpath, str):
+                            found = _resolve_tex_entry(tpath, tex_lookup)
+                            if found and found["id"] not in seen_ids:
+                                seen_ids.add(found["id"])
+                                out.append(found)
+        # Also check direct textures: ["Texture.xxx"]
+        for tv in rc.get("textures") or []:
+            if isinstance(tv, str) and tv.lower().startswith("texture."):
+                tk = tv.split(".", 1)[1]
+                tpath = texs.get(tk)
+                if isinstance(tpath, str):
+                    found = _resolve_tex_entry(tpath, tex_lookup)
+                    if found and found["id"] not in seen_ids:
+                        seen_ids.add(found["id"])
+                        out.append(found)
+        return out
+
+    bg_pages: list[dict[str, Any]] = []
+    dynamic_slots: list[dict[str, Any]] = []
+    slot_buttons: list[dict[str, Any]] = []
+    seen_slot_bones: set[str] = set()
+
+    for rc_entry in desc.get("render_controllers") or []:
+        rc_id = rc_entry if isinstance(rc_entry, str) else (next(iter(rc_entry.keys())) if isinstance(rc_entry, dict) and rc_entry else "")
+        rc = rc_defs.get(rc_id)
+        if not isinstance(rc, dict):
+            continue
+        rc_texs = _resolve_rc_tex_list(rc)
+        if not rc_texs:
+            continue
+        # Collect explicitly enabled bones in part_visibility
+        enabled_bones: list[str] = []
+        for pv in rc.get("part_visibility") or []:
+            if isinstance(pv, dict):
+                for bn, val in pv.items():
+                    if bn != "*" and val is not False and str(val).lower() != "false":
+                        enabled_bones.append(bn)
+        if board_name in enabled_bones or not enabled_bones:
+            if not bg_pages:
+                bg_pages = rc_texs
+            continue
+        for bn in enabled_bones:
+            low_bn = bn.lower()
+            if bn in seen_slot_bones or bn == board_name or any(skip in low_bn for skip in ("hov", "cursor", "flash", "shadow", "back", "glass", "root")):
+                continue
+            bobj = bones_by_name.get(bn)
+            if not bobj or not bobj.get("cubes"):
+                continue
+            c0 = bobj["cubes"][0]
+            co = c0.get("origin") or [0, 0, 0]
+            cs = c0.get("size") or [0, 0, 0]
+            px = (float(co[0]) - bx) / bw * width
+            py = (by + bh - (float(co[1]) + float(cs[1]))) / bh * height
+            pw = float(cs[0]) / bw * width
+            ph = float(cs[1]) / bh * height
+            if pw < 8 or ph < 8 or px < -4 or py < -4 or px + pw > width + 8 or py + ph > height + 8:
+                continue
+            seen_slot_bones.add(bn)
+            dynamic_slots.append(
+                {
+                    "id": bn,
+                    "x": round(px, 2),
+                    "y": round(py, 2),
+                    "w": round(pw, 2),
+                    "h": round(ph, 2),
+                    "kind": "value",
+                    "options": rc_texs,
+                    "default_idx": 0,
+                }
+            )
+            slot_buttons.append(
+                {
+                    "id": f"val:{bn}",
+                    "x": round(px, 2),
+                    "y": round(py, 2),
+                    "w": round(pw, 2),
+                    "h": round(ph, 2),
+                    "target_panel": None,
+                    "uv_normal": None,
+                    "uv_hover": None,
+                    "uv_on": None,
+                    "uv_content": None,
+                    "hidden_default": False,
+                }
+            )
+
+    if not bg_pages:
+        # Fallback to default texture if no RC explicitly named board_name
+        for tv in texs.values():
+            if isinstance(tv, str):
+                found = _resolve_tex_entry(tv, tex_lookup)
+                if found:
+                    bg_pages.append(found)
+                    break
+    if not bg_pages:
+        return None
+
+    panels_out: dict[str, dict[str, Any]] = {}
+    for idx, bg_tex in enumerate(bg_pages):
+        pkey = Path(bg_tex.get("pack_rel_path") or f"page_{idx}").stem
+        if pkey in panels_out:
+            pkey = f"{pkey}_{idx}"
+        panels_out[pkey] = {
+            "key": pkey,
+            "id": f"{ident}:{pkey}",
+            "width": width,
+            "height": height,
+            "tex_w": tex_w,
+            "tex_h": tex_h,
+            "board_uv": board_uv,
+            "base_texture": bg_tex,
+            "lang_textures": {},
+            "buttons": slot_buttons,
+            "decors": [],
+            "dynamic_slots": dynamic_slots,
+        }
+
+    home_key = next(iter(panels_out.keys()))
+    return {
+        "mode": "floating_panel",
+        "identifier": ident,
+        "home_panel": home_key,
+        "locales": [],
+        "default_locale": "default",
+        "panels": panels_out,
+    }
+
+
 def extract_interactive_guidebook(
     root_dir: Path,
     tex_lookup: dict[str, dict[str, Any]],
@@ -1091,7 +1413,9 @@ def extract_interactive_guidebook(
 
     if picked["mode"] == "floating_panel":
         if picked.get("hotspot_def"):
-            return _extract_hotspot_panel_bundle(picked["desc"], picked["hotspot_def"], tex_lookup)
+            return _extract_hotspot_panel_bundle(root_dir, picked["desc"], picked["hotspot_def"], tex_lookup)
+        if picked.get("generic_rp_panel"):
+            return _extract_generic_rp_panel_bundle(root_dir, picked["desc"], tex_lookup)
         return _extract_floating_panel_bundle(root_dir, picked["panels_def"], picked["home_panel"], tex_lookup)
     if picked["mode"] == "flipbook_3d":
         return _extract_flipbook_bundle(root_dir, picked["desc"], tex_lookup)

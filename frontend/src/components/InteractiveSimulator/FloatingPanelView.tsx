@@ -540,6 +540,68 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
           </div>
         </div>
 
+        {resolvedDynamicSlots.length > 0 && (
+          <div>
+            <div className="mb-1.5 text-xs font-medium text-slate-300">
+              动态槽位贴图 ({resolvedDynamicSlots.length})
+            </div>
+            <div className="max-h-48 space-y-1 overflow-y-auto pr-1">
+              {resolvedDynamicSlots.map(({ slot, ref, idx }) => (
+                <div
+                  key={slot.id}
+                  className="flex items-center justify-between gap-1 rounded border border-slate-800 bg-slate-950/70 px-2 py-1 text-[11px]"
+                >
+                  <span className="font-mono text-amber-300">{slot.id}</span>
+                  <div className="flex items-center gap-1">
+                    {slot.options.length > 1 && (
+                      <>
+                        <button
+                          onClick={() => {
+                            const mapKey = slot.id === 'tb' ? '__detail_tb__' : `${currentKey}:${slot.id}`;
+                            setSlotIdxMap((prev) => ({
+                              ...prev,
+                              [mapKey]: (idx - 1 + slot.options.length) % slot.options.length,
+                            }));
+                          }}
+                          className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300 hover:bg-slate-700"
+                          title="上一个贴图"
+                        >
+                          ‹
+                        </button>
+                        <span className="min-w-[36px] text-center font-mono text-[10px] text-slate-400">
+                          {idx + 1}/{slot.options.length}
+                        </span>
+                        <button
+                          onClick={() => {
+                            const mapKey = slot.id === 'tb' ? '__detail_tb__' : `${currentKey}:${slot.id}`;
+                            setSlotIdxMap((prev) => ({
+                              ...prev,
+                              [mapKey]: (idx + 1) % slot.options.length,
+                            }));
+                          }}
+                          className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300 hover:bg-slate-700"
+                          title="下一个贴图"
+                        >
+                          ›
+                        </button>
+                      </>
+                    )}
+                    {ref && (
+                      <button
+                        onClick={() => onJumpToTexture(ref.id)}
+                        className="rounded p-0.5 text-amber-400 hover:bg-slate-800"
+                        title={`跳转汉化: ${ref.pack_rel_path || ref.path || ref.id}`}
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {navButtons.length > 0 && (
           <div>
             <div className="mb-1.5 text-xs font-medium text-slate-300">可跳转的子菜单按键</div>
