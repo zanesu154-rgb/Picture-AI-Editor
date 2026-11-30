@@ -338,8 +338,12 @@ export function BedrockModel3D({
       flipBone.group.visible = false;
     }
 
-    // Pick secondary page bone for books without a dedicated 'flip' bone (e.g. SoulCraft page1/page2)
-    const swingPageBone = !flipBone ? boneGroups.get('page1') || boneGroups.get('page2') || boneGroups.get('page') : null;
+    // Pick secondary page bone for books without a dedicated 'flip' bone:
+    // - Z-axis page bone (e.g. More Biomes `middle_loading`)
+    // - Y-axis page bone (e.g. SoulCraft `page1` / `page2` / `page`)
+    const zFlipBone = !flipBone ? boneGroups.get('middle_loading') || boneGroups.get('page_flip') : null;
+    const swingPageBone =
+      !flipBone && !zFlipBone ? boneGroups.get('page1') || boneGroups.get('page2') || boneGroups.get('page') : null;
 
     const box = new THREE.Box3().setFromObject(rootGroup);
     const center = new THREE.Vector3();
@@ -373,17 +377,21 @@ export function BedrockModel3D({
           const endDeg = fa.dir === 1 ? 168 : -12;
           const deg = startDeg + (endDeg - startDeg) * ease;
           flipBone.group.rotation.y = -deg * DEG2RAD;
+        } else if (zFlipBone) {
+          // Z-hinged book flip (More Biomes middle_loading swings 1° <-> 199° across the spine)
+          const startDeg = fa.dir === 1 ? 1 : 199;
+          const endDeg = fa.dir === 1 ? 199 : 1;
+          const deg = startDeg + (endDeg - startDeg) * ease;
+          zFlipBone.group.rotation.z = -deg * DEG2RAD;
         } else if (swingPageBone) {
           const swingDeg = Math.sin(ease * Math.PI) * 140 * fa.dir;
           swingPageBone.group.rotation.y = -(swingPageBone.baseRot[1] + swingDeg) * DEG2RAD;
-        } else {
-          rootGroup.rotation.y = Math.sin(ease * Math.PI) * 0.22 * fa.dir;
         }
         if (t >= 1) {
           flipAnimRef.current = null;
           if (flipBone && isolatedBone === '__all__') flipBone.group.visible = false;
+          if (zFlipBone) zFlipBone.group.rotation.z = -zFlipBone.baseRot[2] * DEG2RAD;
           if (swingPageBone) swingPageBone.group.rotation.y = -swingPageBone.baseRot[1] * DEG2RAD;
-          rootGroup.rotation.y = 0;
         }
       }
 
