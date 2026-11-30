@@ -74,18 +74,23 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
   const [hoveredBtn, setHoveredBtn] = useState<FloatingPanelButton | null>(null);
   const [activeBtns, setActiveBtns] = useState<Record<string, boolean>>({ 'mode:wall': true });
   const [activeTab, setActiveTab] = useState<number>(0);
+  const [gridOffset, setGridOffset] = useState<number>(0);
+  const [slotIdxMap, setSlotIdxMap] = useState<Record<string, number>>({});
   const [alphaBoost, setAlphaBoost] = useState<number>(0); // 0 = auto
   const [lowAlphaDetected, setLowAlphaDetected] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [baseCanvas, setBaseCanvas] = useState<HTMLCanvasElement | null>(null);
   const [langCanvas, setLangCanvas] = useState<HTMLCanvasElement | null>(null);
+  const slotCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const [slotTick, setSlotTick] = useState(0);
 
   useEffect(() => {
     setCurrentKey(homeKey);
     setHistory([]);
     setLocale(bundle.default_locale || 'en');
     setActiveTab(0);
+    setGridOffset(0);
   }, [homeKey, bundle.default_locale]);
 
   const panel = panels[currentKey] || panels[homeKey];
@@ -133,12 +138,55 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
     });
   }, [langUrl, alphaBoost]);
 
+  // Resolve active texture ref for each dynamic slot on the current panel
+  const resolvedDynamicSlots = useMemo(() => {
+    if (!panel?.dynamic_slots?.length) return [];
+    return panel.dynamic_slots.map((slot) => {
+      const len = slot.options.length;
+      if (len === 0) return { slot, ref: null as FloatingPanelTexRef | null, idx: 0 };
+      const key = `${currentKey}:${slot.id}`;
+      let idx: number;
+      if (slot.id === 'tb' && slotIdxMap['__detail_tb__'] !== undefined) {
+        idx = ((slotIdxMap['__detail_tb__'] % len) + len) % len;
+      } else if (slot.kind === 'thumb' && slot.id !== 'tb') {
+        idx = (((slot.default_idx + gridOffset) % len) + len) % len;
+      } else {
+        const stored = slotIdxMap[key];
+        idx = (((stored !== undefined ? stored : slot.default_idx) % len) + len) % len;
+      }
+      return { slot, ref: slot.options[idx] || null, idx };
+    });
+  }, [panel, currentKey, gridOffset, slotIdxMap]);
+
+  // Clear dynamic slot cache when alphaBoost changes
+  useEffect(() => {
+    slotCacheRef.current.clear();
+    setSlotTick((t) => t + 1);
+  }, [alphaBoost]);
+
+  // Load any uncached dynamic slot textures
+  useEffect(() => {
+    const cleanups: (() => void)[] = [];
+    for (const { ref } of resolvedDynamicSlots) {
+      const url = texUrl(ref);
+      if (!url || slotCacheRef.current.has(url)) continue;
+      const stop = loadBoostedCanvas(url, alphaBoost, (c, low) => {
+        slotCacheRef.current.set(url, c);
+        if (low) setLowAlphaDetected(true);
+        setSlotTick((t) => t + 1);
+      });
+      cleanups.push(stop);
+    }
+    return () => cleanups.forEach((fn) => fn());
+  }, [resolvedDynamicSlots, texUrl, alphaBoost]);
+
   const navigateTo = useCallback(
     (targetKey: string) => {
       if (!panels[targetKey] || targetKey === currentKey) return;
       setHistory((prev) => [...prev, currentKey]);
       setCurrentKey(targetKey);
       setActiveTab(0);
+      setGridOffset(0);
       setHoveredBtn(null);
     },
     [panels, currentKey]
@@ -150,12 +198,14 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
         if (currentKey !== homeKey) {
           setCurrentKey(homeKey);
           setActiveTab(0);
+          setGridOffset(0);
         }
         return prev;
       }
       const next = prev.slice(0, -1);
       setCurrentKey(prev[prev.length - 1]);
       setActiveTab(0);
+      setGridOffset(0);
       setHoveredBtn(null);
       return next;
     });
@@ -167,6 +217,42 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
       if (/^tab:\d+$/.test(btn.id)) {
         setActiveTab(Number(btn.id.split(':')[1]));
         return;
+      }
+      // Handle grid paging & subtabs (e.g. BaDiErQi 上页/下页 & 4 subtabs)
+      if (btn.id === 'grid:prev') {
+        setGridOffset((o) => o - 8);
+        return;
+      }
+      if (btn.id === 'grid:next') {
+        setGridOffset((o) => o + 8);
+        return;
+      }
+      if (btn.id.startsWith('subtab:')) {
+        const subIdx = Number(btn.id.split(':')[1]) || 0;
+        setGridOffset(subIdx * 8);
+        return;
+      }
+      // Handle dynamic option value - / + / click cycling (e.g. BaDiErQi settings v0..v6)
+      if (btn.id.startsWith('dec:') || btn.id.startsWith('inc:') || btn.id.startsWith('val:')) {
+        const [op, slotId] = btn.id.split(':');
+        const delta = op === 'dec' ? -1 : 1;
+        const slot = panel?.dynamic_slots?.find((s) => s.id === slotId);
+        if (slot && slot.options.length > 0) {
+          const mapKey = `${currentKey}:${slotId}`;
+          setSlotIdxMap((prev) => {
+            const cur = prev[mapKey] !== undefined ? prev[mapKey] : slot.default_idx;
+            return { ...prev, [mapKey]: (cur + delta + slot.options.length) % slot.options.length };
+          });
+        }
+        return;
+      }
+      // When clicking a structure card into detail view, pass its thumbnail index to detail's `tb` slot
+      if (btn.id.startsWith('card:')) {
+        const slotIdx = Number(btn.id.split(':')[1]) || 0;
+        const match = resolvedDynamicSlots.find((r) => r.slot.id === `t${slotIdx}`);
+        if (match) {
+          setSlotIdxMap((prev) => ({ ...prev, __detail_tb__: match.idx }));
+        }
       }
       if (btn.target_panel && panels[btn.target_panel]) {
         if (btn.id === 'back' && history.length > 0) {
@@ -191,7 +277,7 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
         return next;
       });
     },
-    [panels, history.length, goBack, navigateTo]
+    [panel, currentKey, panels, history.length, goBack, navigateTo, resolvedDynamicSlots]
   );
 
   // Render floating panel onto 2D canvas
@@ -231,7 +317,26 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
       drawSprite(baseCanvas, panel.board_uv, 0, 0, panel.width, panel.height);
     }
 
-    // 2. Buttons (tiles)
+    // 2. Dynamic overlay slots (e.g. BaDiErQi structure thumbnails t0..t7/tb and option values v0..v7)
+    for (const { slot, ref } of resolvedDynamicSlots) {
+      const url = texUrl(ref);
+      const imgCanvas = url ? slotCacheRef.current.get(url) : null;
+      if (imgCanvas) {
+        ctx.drawImage(
+          imgCanvas,
+          0,
+          0,
+          imgCanvas.width,
+          imgCanvas.height,
+          slot.x * scale,
+          slot.y * scale,
+          slot.w * scale,
+          slot.h * scale
+        );
+      }
+    }
+
+    // 3. Buttons (tiles + hover highlights)
     for (const btn of panel.buttons) {
       if (!isButtonVisible(btn)) continue;
       const isHover = hoveredBtn?.id === btn.id;
@@ -256,12 +361,12 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
       }
     }
 
-    // 3. Static on-board decors & localized text overlays
+    // 4. Static on-board decors & localized text overlays
     for (const dec of panel.decors) {
       const src = dec.is_text_pass ? langCanvas : baseCanvas;
       drawSprite(src, dec.uv, dec.x, dec.y, dec.w, dec.h);
     }
-  }, [panel, baseCanvas, langCanvas, hoveredBtn, activeBtns, activeTab, isButtonVisible]);
+  }, [panel, baseCanvas, langCanvas, hoveredBtn, activeBtns, activeTab, isButtonVisible, resolvedDynamicSlots, slotTick, texUrl]);
 
   const hitTestButton = (e: React.MouseEvent<HTMLCanvasElement>): FloatingPanelButton | null => {
     if (!panel || !canvasRef.current) return null;

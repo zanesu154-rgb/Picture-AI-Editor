@@ -894,6 +894,34 @@ def _extract_hotspot_panel_bundle(
             "hidden_default": False,
         }
 
+    # Collect sorted structure thumbnails (t0..tN) and option value textures (v0..vN)
+    thumb_entries: list[tuple[int, dict[str, Any]]] = []
+    value_entries: list[tuple[int, dict[str, Any]]] = []
+    for tk, tv in texs.items():
+        if not isinstance(tv, str):
+            continue
+        if re.match(r"^t\d+$", tk):
+            found = _resolve_tex_entry(tv, tex_lookup)
+            if found:
+                thumb_entries.append((int(tk[1:]), found))
+        elif re.match(r"^v\d+$", tk):
+            found = _resolve_tex_entry(tv, tex_lookup)
+            if found:
+                value_entries.append((int(tk[1:]), found))
+    thumb_entries.sort(key=lambda x: x[0])
+    value_entries.sort(key=lambda x: x[0])
+    all_thumbs = [x[1] for x in thumb_entries]
+    all_values = [x[1] for x in value_entries]
+
+    # Category starting offset into thumbnails so each category shows distinct buildings
+    cat_thumb_offsets = {
+        "grid_houses": 0,
+        "grid_farms": 32,
+        "grid_trees": 64,
+        "grid_walls": 96,
+        "grid_random": 112,
+    }
+
     panels_out: dict[str, dict[str, Any]] = {}
     for pkey, pidx in pages_map.items():
         # Resolve page texture (p0..pN or page_0..page_N)
@@ -906,6 +934,8 @@ def _extract_hotspot_panel_bundle(
         base_tex = _resolve_tex_entry(str(tex_path), tex_lookup) if isinstance(tex_path, str) else None
 
         buttons: list[dict[str, Any]] = []
+        dynamic_slots: list[dict[str, Any]] = []
+
         # Always include the 8 left sidebar navigation buttons
         for h_idx, bid, target in sidebar_targets:
             b = _hs_btn(h_idx, bid, target)
@@ -916,13 +946,50 @@ def _extract_hotspot_panel_bundle(
         if close_b:
             buttons.append(close_b)
 
-        # Grid pages: 8 structure cards (hotspots 12..19) -> detail view
+        # Grid pages: 8 structure cards (hotspots 12..19) + top 4 subtabs (8..11) + prev/next (20..21)
         if pkey.startswith("grid_"):
+            base_off = cat_thumb_offsets.get(pkey, 0) % max(1, len(all_thumbs))
+            for ti in range(4):
+                bt = _hs_btn(8 + ti, f"subtab:{ti}", None)
+                if bt:
+                    buttons.append(bt)
             for slot_i in range(8):
                 b = _hs_btn(12 + slot_i, f"card:{slot_i}", "detail")
                 if b:
                     buttons.append(b)
-        # Settings pages: top tabs (8..11) + prev/next (20..21) to switch between all settings pages
+                    if all_thumbs:
+                        dynamic_slots.append(
+                            {
+                                "id": f"t{slot_i}",
+                                "x": b["x"],
+                                "y": b["y"],
+                                "w": b["w"],
+                                "h": b["h"],
+                                "kind": "thumb",
+                                "options": all_thumbs,
+                                "default_idx": (base_off + slot_i) % len(all_thumbs),
+                            }
+                        )
+            bp = _hs_btn(20, "grid:prev", None)
+            bn = _hs_btn(21, "grid:next", None)
+            if bp:
+                buttons.append(bp)
+            if bn:
+                buttons.append(bn)
+            if all_values:
+                dynamic_slots.append(
+                    {
+                        "id": "v7",
+                        "x": 548.0,
+                        "y": 532.0,
+                        "w": 144.0,
+                        "h": 48.0,
+                        "kind": "value",
+                        "options": all_values,
+                        "default_idx": 0,
+                    }
+                )
+        # Settings pages: top tabs (8..11), prev/next (20..21), -/+ controls (24..37), and dynamic value boxes (38..44)
         elif pkey.startswith("settings_") and settings_pages:
             for ti in range(min(4, len(settings_pages))):
                 b = _hs_btn(8 + ti, f"tab:{settings_pages[ti]}", settings_pages[ti])
@@ -937,11 +1004,47 @@ def _extract_hotspot_panel_bundle(
                 buttons.append(bp)
             if bn:
                 buttons.append(bn)
-        # Detail page: back button at hotspot 20 or 23
+            for row_i in range(7):
+                b_dec = _hs_btn(24 + row_i, f"dec:v{row_i}", None)
+                b_inc = _hs_btn(31 + row_i, f"inc:v{row_i}", None)
+                b_val = _hs_btn(38 + row_i, f"val:v{row_i}", None)
+                if b_dec:
+                    buttons.append(b_dec)
+                if b_inc:
+                    buttons.append(b_inc)
+                if b_val:
+                    buttons.append(b_val)
+                    if all_values:
+                        dynamic_slots.append(
+                            {
+                                "id": f"v{row_i}",
+                                "x": b_val["x"],
+                                "y": b_val["y"],
+                                "w": b_val["w"],
+                                "h": b_val["h"],
+                                "kind": "value",
+                                "options": all_values,
+                                "default_idx": row_i % len(all_values),
+                            }
+                        )
+        # Detail page: big thumbnail preview (tb) + back button
         elif pkey == "detail":
             bb = _hs_btn(23, "back", home_key)
             if bb:
                 buttons.append(bb)
+            if all_thumbs:
+                dynamic_slots.append(
+                    {
+                        "id": "tb",
+                        "x": 248.0,
+                        "y": 144.0,
+                        "w": 300.0,
+                        "h": 300.0,
+                        "kind": "thumb",
+                        "options": all_thumbs,
+                        "default_idx": 0,
+                    }
+                )
 
         panels_out[pkey] = {
             "key": pkey,
@@ -955,6 +1058,7 @@ def _extract_hotspot_panel_bundle(
             "lang_textures": {},
             "buttons": buttons,
             "decors": [],
+            "dynamic_slots": dynamic_slots,
         }
 
     return {

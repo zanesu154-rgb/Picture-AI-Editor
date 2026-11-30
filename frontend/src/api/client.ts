@@ -170,6 +170,17 @@ export interface FloatingPanelDecor {
   is_text_pass: boolean;
 }
 
+export interface FloatingPanelDynamicSlot {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  kind: 'thumb' | 'value';
+  options: FloatingPanelTexRef[];
+  default_idx: number;
+}
+
 export interface FloatingPanelDef {
   key: string;
   id: string;
@@ -182,6 +193,7 @@ export interface FloatingPanelDef {
   lang_textures: Record<string, FloatingPanelTexRef>;
   buttons: FloatingPanelButton[];
   decors: FloatingPanelDecor[];
+  dynamic_slots?: FloatingPanelDynamicSlot[];
 }
 
 export interface InteractiveGuidebookBundle {
