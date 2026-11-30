@@ -422,12 +422,38 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
               onChange={(e) => navigateTo(e.target.value)}
               className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-amber-200 outline-none"
             >
-              {panelKeys.map((k) => (
+              {panelKeys.map((k, idx) => (
                 <option key={k} value={k}>
-                  面板: {k} ({panels[k].id})
+                  [{idx + 1}/{panelKeys.length}] {k}
                 </option>
               ))}
             </select>
+            {panelKeys.length > 1 && (
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => {
+                    const idx = panelKeys.indexOf(currentKey);
+                    if (idx > 0) navigateTo(panelKeys[idx - 1]);
+                  }}
+                  disabled={panelKeys.indexOf(currentKey) <= 0}
+                  className="rounded bg-slate-800 px-2 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                  title="上一页/上一个面板"
+                >
+                  ‹ 上页
+                </button>
+                <button
+                  onClick={() => {
+                    const idx = panelKeys.indexOf(currentKey);
+                    if (idx >= 0 && idx < panelKeys.length - 1) navigateTo(panelKeys[idx + 1]);
+                  }}
+                  disabled={panelKeys.indexOf(currentKey) >= panelKeys.length - 1}
+                  className="rounded bg-slate-800 px-2 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                  title="下一页/下一个面板"
+                >
+                  下页 ›
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2">

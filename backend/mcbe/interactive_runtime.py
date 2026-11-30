@@ -400,7 +400,11 @@ def _find_candidate_guidebooks(root_dir: Path) -> list[dict[str, Any]]:
             continue
 
         # Type C3: Generic multi-RenderController flat floating panel entity (pure RP fallback for unknown menus)
-        if not is_attach and len(rcs) >= 2 and len(texs) >= 2 and _is_flat_ui_panel_geo(root_dir, geos):
+        is_env_entity = any(
+            k in low_ident
+            for k in ("_sky", "skybox", "cloud", "_fx", "particle", "beam", "aura", "vfx", "effect", "_cover", "_icon")
+        )
+        if not is_attach and not is_env_entity and len(rcs) >= 2 and len(texs) >= 2 and _is_flat_ui_panel_geo(root_dir, geos):
             seen_ids.add(ident)
             score = 180 + len(rcs) + min(50, len(texs))
             found.append((score, {"mode": "floating_panel", "desc": desc, "generic_rp_panel": True}))
@@ -408,8 +412,8 @@ def _find_candidate_guidebooks(root_dir: Path) -> list[dict[str, Any]]:
 
         # Type B: 3D Entity or Attachable Flip-Page Book (e.g., More Biomes, SoulCraft, BaDiErQi, QingSongJianZao, ZaiJuGongFang)
         if is_book_named and len(texs) >= 2:
-            # Skip tiny cover/icon/hand-prop entities if they aren't real multi-page books
-            if any(x in low_ident for x in ("_cover", "_icon", "_hand")) and len(texs) < 5:
+            # Skip cover/icon/hand-prop decoration helper entities (e.g. rc_bv:guidebook_cover, eb:tutorial_book)
+            if any(x in low_ident for x in ("_cover", "_icon", "_hand")):
                 continue
             # Also skip attachables whose primary geometry is a closed hand-held prop (`_hand`)
             geo_blob = " ".join(str(v).lower() for v in geos.values())
@@ -1330,11 +1334,8 @@ def _extract_generic_rp_panel_bundle(
                         out.append(found)
         return out
 
-    bg_pages: list[dict[str, Any]] = []
-    dynamic_slots: list[dict[str, Any]] = []
-    slot_buttons: list[dict[str, Any]] = []
-    seen_slot_bones: set[str] = set()
-
+    # Resolve all RCs with their texture lists and geometry info
+    rc_entries_resolved: list[dict[str, Any]] = []
     for rc_entry in desc.get("render_controllers") or []:
         rc_id = rc_entry if isinstance(rc_entry, str) else (next(iter(rc_entry.keys())) if isinstance(rc_entry, dict) and rc_entry else "")
         rc = rc_defs.get(rc_id)
@@ -1343,18 +1344,69 @@ def _extract_generic_rp_panel_bundle(
         rc_texs = _resolve_rc_tex_list(rc)
         if not rc_texs:
             continue
-        # Collect explicitly enabled bones in part_visibility
         enabled_bones: list[str] = []
         for pv in rc.get("part_visibility") or []:
             if isinstance(pv, dict):
                 for bn, val in pv.items():
                     if bn != "*" and val is not False and str(val).lower() != "false":
                         enabled_bones.append(bn)
-        if board_name in enabled_bones or not enabled_bones:
-            if not bg_pages:
-                bg_pages = rc_texs
+        rc_entries_resolved.append({"id": rc_id, "rc": rc, "texs": rc_texs, "bones": enabled_bones})
+
+    # Pick the RC with the largest texture array (preferring 'pages'/'page'/'bg' in name) as the primary page list
+    primary_rc = None
+    best_rc_score = -1
+    for item in rc_entries_resolved:
+        low_id = item["id"].lower()
+        if any(skip in low_id for skip in ("cursor", "highlight", "tip", "mark", "keys", "count")):
             continue
-        for bn in enabled_bones:
+        score = len(item["texs"]) * 10 + (50 if ("page" in low_id or "bg" in low_id) else 0)
+        if score > best_rc_score:
+            best_rc_score = score
+            primary_rc = item
+
+    bg_pages: list[dict[str, Any]] = primary_rc["texs"] if primary_rc else []
+
+    # Check if there is a static full-board paper/parchment underlay (e.g. rc_bv:guidebook `paper.png`)
+    underlay_tex: dict[str, Any] | None = None
+    for item in rc_entries_resolved:
+        if item is primary_rc:
+            continue
+        low_id = item["id"].lower()
+        if len(item["texs"]) == 1 and ("paper" in low_id or "parchment" in low_id or "backdrop" in low_id):
+            underlay_tex = item["texs"][0]
+            break
+
+    # Check if there is a per-page aligned overlay array (e.g. rc_bv:guidebook `counts` Array.counts[page])
+    per_page_overlays: list[dict[str, Any] | None] = []
+    for item in rc_entries_resolved:
+        if item is primary_rc:
+            continue
+        low_id = item["id"].lower()
+        if "count" in low_id or "overlay" in low_id:
+            arrs = (item["rc"].get("arrays") or {}).get("textures") or {}
+            if isinstance(arrs, dict) and arrs:
+                raw_arr = next(iter(arrs.values()))
+                if isinstance(raw_arr, list) and len(raw_arr) == len(bg_pages):
+                    for tv in raw_arr:
+                        tk = str(tv).split(".", 1)[-1]
+                        if tk.lower() in ("blank", "empty", "none"):
+                            per_page_overlays.append(None)
+                        else:
+                            tpath = texs.get(tk)
+                            per_page_overlays.append(_resolve_tex_entry(tpath, tex_lookup) if isinstance(tpath, str) else None)
+                    break
+
+    dynamic_slots: list[dict[str, Any]] = []
+    slot_buttons: list[dict[str, Any]] = []
+    seen_slot_bones: set[str] = set()
+
+    for item in rc_entries_resolved:
+        if item is primary_rc:
+            continue
+        low_id = item["id"].lower()
+        if any(skip in low_id for skip in ("cover", "paper", "cursor", "highlight", "tip", "mark", "keys", "count")):
+            continue
+        for bn in item["bones"]:
             low_bn = bn.lower()
             if bn in seen_slot_bones or bn == board_name or any(skip in low_bn for skip in ("hov", "cursor", "flash", "shadow", "back", "glass", "root")):
                 continue
@@ -1379,7 +1431,7 @@ def _extract_generic_rp_panel_bundle(
                     "w": round(pw, 2),
                     "h": round(ph, 2),
                     "kind": "value",
-                    "options": rc_texs,
+                    "options": item["texs"],
                     "default_idx": 0,
                 }
             )
@@ -1400,7 +1452,6 @@ def _extract_generic_rp_panel_bundle(
             )
 
     if not bg_pages:
-        # Fallback to default texture if no RC explicitly named board_name
         for tv in texs.values():
             if isinstance(tv, str):
                 found = _resolve_tex_entry(tv, tex_lookup)
@@ -1410,11 +1461,47 @@ def _extract_generic_rp_panel_bundle(
     if not bg_pages:
         return None
 
+    # Use actual page image dimensions if available (e.g. 384x256 for rc_bv:guidebook instead of cover 396x272)
+    first_page_w = int(bg_pages[0].get("width") or width)
+    first_page_h = int(bg_pages[0].get("height") or height)
+    if underlay_tex:
+        width, height = first_page_w, first_page_h
+        tex_w, tex_h = first_page_w, first_page_h
+        board_uv = [0.0, 0.0, float(width), float(height)]
+
     panels_out: dict[str, dict[str, Any]] = {}
-    for idx, bg_tex in enumerate(bg_pages):
-        pkey = Path(bg_tex.get("pack_rel_path") or f"page_{idx}").stem
+    for idx, page_tex in enumerate(bg_pages):
+        pkey = Path(page_tex.get("pack_rel_path") or f"page_{idx}").stem
         if pkey in panels_out:
             pkey = f"{pkey}_{idx}"
+        page_slots = list(dynamic_slots)
+        if underlay_tex:
+            # Draw paper underlay as board, and page_tex (+ optional counts overlay) on top
+            page_slots = [
+                {
+                    "id": f"page_{idx}",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "w": float(width),
+                    "h": float(height),
+                    "kind": "thumb",
+                    "options": [page_tex],
+                    "default_idx": 0,
+                }
+            ] + page_slots
+            if idx < len(per_page_overlays) and per_page_overlays[idx]:
+                page_slots.append(
+                    {
+                        "id": f"counts_{idx}",
+                        "x": 0.0,
+                        "y": 0.0,
+                        "w": float(width),
+                        "h": float(height),
+                        "kind": "value",
+                        "options": [per_page_overlays[idx]],
+                        "default_idx": 0,
+                    }
+                )
         panels_out[pkey] = {
             "key": pkey,
             "id": f"{ident}:{pkey}",
@@ -1423,11 +1510,11 @@ def _extract_generic_rp_panel_bundle(
             "tex_w": tex_w,
             "tex_h": tex_h,
             "board_uv": board_uv,
-            "base_texture": bg_tex,
+            "base_texture": underlay_tex or page_tex,
             "lang_textures": {},
             "buttons": slot_buttons,
             "decors": [],
-            "dynamic_slots": dynamic_slots,
+            "dynamic_slots": page_slots,
         }
 
     home_key = next(iter(panels_out.keys()))
