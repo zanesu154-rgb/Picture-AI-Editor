@@ -176,7 +176,9 @@ export interface FloatingPanelDynamicSlot {
   y: number;
   w: number;
   h: number;
-  kind: 'thumb' | 'value';
+  kind: 'thumb' | 'value' | 'block3d' | 'vanilla';
+  model_3d_key?: string;
+  vanilla_item?: string;
   options: FloatingPanelTexRef[];
   default_idx: number;
 }
@@ -265,6 +267,7 @@ export interface InteractiveGuidebookBundle {
   // floating_panel fields
   home_panel?: string;
   panels?: Record<string, FloatingPanelDef>;
+  block_models_3d?: Record<string, BedrockGeo3D>;
 }
 
 export interface BedrockGeo3D {

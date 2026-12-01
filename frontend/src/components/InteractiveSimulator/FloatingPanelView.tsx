@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ExternalLink, Home, Layers, MousePointerClick } from 'lucide-react';
 import { api, FloatingPanelButton, FloatingPanelTexRef, InteractiveGuidebookBundle } from '../../api/client';
+import { renderIsometricBlockIcon } from '../../utils/isometricBlockIcon';
+import { drawVanillaItemIcon } from '../../utils/vanillaItemIcon';
 
 interface Props {
   projectId: string;
@@ -317,23 +319,51 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
       drawSprite(baseCanvas, panel.board_uv, 0, 0, panel.width, panel.height);
     }
 
-    // 2. Dynamic overlay slots (e.g. BaDiErQi structure thumbnails t0..t7/tb and option values v0..v7)
+    // 2. Dynamic overlay slots (e.g. BaDiErQi thumbnails, ZaiJuGongFang pages + 3D block icons + vanilla recipe icons)
     for (const { slot, ref } of resolvedDynamicSlots) {
+      if (slot.kind === 'vanilla' && slot.vanilla_item) {
+        drawVanillaItemIcon(ctx, slot.vanilla_item, slot.x * scale, slot.y * scale, slot.w * scale, slot.h * scale);
+        continue;
+      }
       const url = texUrl(ref);
       const imgCanvas = url ? slotCacheRef.current.get(url) : null;
-      if (imgCanvas) {
-        ctx.drawImage(
-          imgCanvas,
-          0,
-          0,
-          imgCanvas.width,
-          imgCanvas.height,
-          slot.x * scale,
-          slot.y * scale,
-          slot.w * scale,
-          slot.h * scale
-        );
+      if (!imgCanvas) continue;
+      if (slot.kind === 'block3d' && slot.model_3d_key && bundle.block_models_3d?.[slot.model_3d_key]) {
+        const isoKey = `iso::${slot.model_3d_key}::${url}`;
+        let isoCanvas = slotCacheRef.current.get(isoKey);
+        if (!isoCanvas) {
+          const rendered = renderIsometricBlockIcon(bundle.block_models_3d[slot.model_3d_key], imgCanvas);
+          if (rendered) {
+            slotCacheRef.current.set(isoKey, rendered);
+            isoCanvas = rendered;
+          }
+        }
+        if (isoCanvas) {
+          ctx.drawImage(
+            isoCanvas,
+            0,
+            0,
+            isoCanvas.width,
+            isoCanvas.height,
+            slot.x * scale,
+            slot.y * scale,
+            slot.w * scale,
+            slot.h * scale
+          );
+          continue;
+        }
       }
+      ctx.drawImage(
+        imgCanvas,
+        0,
+        0,
+        imgCanvas.width,
+        imgCanvas.height,
+        slot.x * scale,
+        slot.y * scale,
+        slot.w * scale,
+        slot.h * scale
+      );
     }
 
     // 3. Buttons (tiles + hover highlights)
@@ -366,7 +396,7 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
       const src = dec.is_text_pass ? langCanvas : baseCanvas;
       drawSprite(src, dec.uv, dec.x, dec.y, dec.w, dec.h);
     }
-  }, [panel, baseCanvas, langCanvas, hoveredBtn, activeBtns, activeTab, isButtonVisible, resolvedDynamicSlots, slotTick, texUrl]);
+  }, [panel, baseCanvas, langCanvas, hoveredBtn, activeBtns, activeTab, isButtonVisible, resolvedDynamicSlots, slotTick, texUrl, bundle.block_models_3d]);
 
   const hitTestButton = (e: React.MouseEvent<HTMLCanvasElement>): FloatingPanelButton | null => {
     if (!panel || !canvasRef.current) return null;
@@ -566,13 +596,15 @@ export function FloatingPanelView({ projectId, bundle, useLocalized, onJumpToTex
           </div>
         </div>
 
-        {resolvedDynamicSlots.length > 0 && (
+        {resolvedDynamicSlots.some((r) => r.slot.kind !== 'vanilla') && (
           <div>
             <div className="mb-1.5 text-xs font-medium text-slate-300">
-              动态槽位贴图 ({resolvedDynamicSlots.length})
+              动态槽位贴图 ({resolvedDynamicSlots.filter((r) => r.slot.kind !== 'vanilla').length})
             </div>
             <div className="max-h-48 space-y-1 overflow-y-auto pr-1">
-              {resolvedDynamicSlots.map(({ slot, ref, idx }) => (
+              {resolvedDynamicSlots
+                .filter((r) => r.slot.kind !== 'vanilla')
+                .map(({ slot, ref, idx }) => (
                 <div
                   key={slot.id}
                   className="flex items-center justify-between gap-1 rounded border border-slate-800 bg-slate-950/70 px-2 py-1 text-[11px]"

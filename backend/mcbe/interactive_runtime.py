@@ -1411,6 +1411,205 @@ def _find_script_book_pages_table(root_dir: Path) -> list[dict[str, Any]] | None
     return None
 
 
+def _eval_default_block_state_vis(expr: Any) -> bool:
+    """Evaluate a Bedrock block `bone_visibility` expression under default block states (0 / false)."""
+    if isinstance(expr, bool):
+        return expr
+    if not isinstance(expr, str):
+        return True
+    s = expr.strip()
+    if not s:
+        return True
+    s_py = re.sub(r"\b(?:q|query)\.block_state\([^)]*\)", "0", s)
+    s_py = s_py.replace("&&", " and ").replace("||", " or ")
+    s_py = re.sub(r"!(?!=)", " not ", s_py)
+    s_py = re.sub(r"\bfalse\b", "False", s_py, flags=re.IGNORECASE)
+    s_py = re.sub(r"\btrue\b", "True", s_py, flags=re.IGNORECASE)
+    try:
+        return bool(eval(s_py, {"__builtins__": {}}, {}))
+    except Exception:
+        return True
+
+
+def _make_full_block_geo(ident: str) -> dict[str, Any]:
+    """Synthesize a standard 16x16x16 unit-cube BedrockGeo3D for `minecraft:geometry.full_block`."""
+    full_face = {"uv": [0.0, 0.0], "uv_size": [16.0, 16.0]}
+    return {
+        "identifier": ident,
+        "texture_width": 16,
+        "texture_height": 16,
+        "bones": [
+            {
+                "name": "cube",
+                "parent": None,
+                "pivot": [0.0, 8.0, 0.0],
+                "rotation": [0.0, 0.0, 0.0],
+                "cubes": [
+                    {
+                        "origin": [-8.0, 0.0, -8.0],
+                        "size": [16.0, 16.0, 16.0],
+                        "inflate": 0.0,
+                        "mirror": False,
+                        "uv_faces": {
+                            "north": full_face,
+                            "south": full_face,
+                            "east": full_face,
+                            "west": full_face,
+                            "up": full_face,
+                            "down": full_face,
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def _resolve_atlas_texture_path(tex_key: str, atlas_map: dict[str, Any]) -> str | None:
+    entry = atlas_map.get(tex_key)
+    if not isinstance(entry, dict):
+        return None
+    tv = entry.get("textures")
+    if isinstance(tv, str):
+        return tv
+    if isinstance(tv, list) and tv:
+        first = tv[0]
+        if isinstance(first, str):
+            return first
+        if isinstance(first, dict) and isinstance(first.get("path"), str):
+            return first["path"]
+    if isinstance(tv, dict) and isinstance(tv.get("path"), str):
+        return tv["path"]
+    return None
+
+
+def _build_addon_item_icon_index(
+    root_dir: Path,
+    tex_lookup: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Resolve custom addon items/blocks to either 2D item sprites or 3D isometric block models."""
+    item_atlas: dict[str, Any] = {}
+    terrain_atlas: dict[str, Any] = {}
+    bp_items: dict[str, dict[str, Any]] = {}
+    bp_blocks: dict[str, dict[str, Any]] = {}
+    block_geos: dict[str, dict[str, Any]] = {}
+
+    for p in root_dir.rglob("*.json"):
+        rel = p.relative_to(root_dir).as_posix().lower()
+        name_low = p.name.lower()
+        if name_low == "item_texture.json":
+            d = parse_jsonc(p.read_text(encoding="utf-8", errors="replace")).data
+            if isinstance(d, dict) and isinstance(d.get("texture_data"), dict):
+                item_atlas.update(d["texture_data"])
+        elif name_low == "terrain_texture.json":
+            d = parse_jsonc(p.read_text(encoding="utf-8", errors="replace")).data
+            if isinstance(d, dict) and isinstance(d.get("texture_data"), dict):
+                terrain_atlas.update(d["texture_data"])
+        elif rel.endswith(".geo.json") or "/models/" in f"/{rel}" or rel.startswith("models/"):
+            d = parse_jsonc(p.read_text(encoding="utf-8", errors="replace")).data
+            if isinstance(d, dict) and isinstance(d.get("minecraft:geometry"), list):
+                for g in d["minecraft:geometry"]:
+                    if isinstance(g, dict):
+                        gid = str((g.get("description") or {}).get("identifier") or "").strip()
+                        if gid:
+                            extracted = _extract_full_3d_geo({"minecraft:geometry": [g]}, gid)
+                            if extracted:
+                                block_geos[gid] = extracted
+        elif "/items/" in f"/{rel}" or rel.startswith("items/"):
+            d = parse_jsonc(p.read_text(encoding="utf-8", errors="replace")).data
+            mi = d.get("minecraft:item") if isinstance(d, dict) else None
+            if isinstance(mi, dict):
+                ident = str((mi.get("description") or {}).get("identifier") or "").strip()
+                if ident:
+                    bp_items[ident] = mi
+        elif "/blocks/" in f"/{rel}" or rel.startswith("blocks/"):
+            d = parse_jsonc(p.read_text(encoding="utf-8", errors="replace")).data
+            mb = d.get("minecraft:block") if isinstance(d, dict) else None
+            if isinstance(mb, dict):
+                ident = str((mb.get("description") or {}).get("identifier") or "").strip()
+                if ident:
+                    bp_blocks[ident] = mb
+
+    specs: dict[str, dict[str, Any]] = {}
+    models_3d: dict[str, dict[str, Any]] = {}
+
+    def _resolve_block(block_id: str) -> dict[str, Any] | None:
+        mb = bp_blocks.get(block_id)
+        if not mb:
+            return None
+        comps = mb.get("components") if isinstance(mb.get("components"), dict) else {}
+        mats = comps.get("minecraft:material_instances")
+        tex_key = ""
+        if isinstance(mats, dict):
+            star = mats.get("*") or next(iter(mats.values()), None)
+            if isinstance(star, dict) and isinstance(star.get("texture"), str):
+                tex_key = star["texture"]
+        tpath = _resolve_atlas_texture_path(tex_key, terrain_atlas) if tex_key else None
+        tinfo = _resolve_tex_entry(tpath, tex_lookup) if tpath else None
+        if not tinfo:
+            return None
+
+        geo_comp = comps.get("minecraft:geometry")
+        geo_id = ""
+        bone_vis: dict[str, Any] = {}
+        if isinstance(geo_comp, str):
+            geo_id = geo_comp
+        elif isinstance(geo_comp, dict):
+            geo_id = str(geo_comp.get("identifier") or "")
+            if isinstance(geo_comp.get("bone_visibility"), dict):
+                bone_vis = geo_comp["bone_visibility"]
+
+        geo_obj: dict[str, Any] | None = None
+        if geo_id == "minecraft:geometry.full_block" or not geo_id:
+            geo_obj = _make_full_block_geo(f"full_block:{block_id}")
+        elif geo_id in block_geos:
+            src_geo = block_geos[geo_id]
+            hidden_bones = {bn for bn, expr in bone_vis.items() if not _eval_default_block_state_vis(expr)}
+            if hidden_bones:
+                geo_obj = {
+                    **src_geo,
+                    "bones": [b for b in src_geo["bones"] if b["name"] not in hidden_bones],
+                }
+            else:
+                geo_obj = src_geo
+        if not geo_obj:
+            return None
+
+        models_3d[block_id] = geo_obj
+        return {"kind": "block3d", "texture": tinfo, "model_3d_key": block_id}
+
+    for block_id in bp_blocks:
+        spec = _resolve_block(block_id)
+        if spec:
+            specs[block_id] = spec
+
+    for item_id, mi in bp_items.items():
+        comps = mi.get("components") if isinstance(mi.get("components"), dict) else {}
+        ic = comps.get("minecraft:icon")
+        icon_key = ""
+        if isinstance(ic, str):
+            icon_key = ic
+        elif isinstance(ic, dict):
+            tx = ic.get("textures")
+            if isinstance(tx, dict) and isinstance(tx.get("default"), str):
+                icon_key = tx["default"]
+            elif isinstance(ic.get("texture"), str):
+                icon_key = ic["texture"]
+        if icon_key:
+            tpath = _resolve_atlas_texture_path(icon_key, item_atlas)
+            tinfo = _resolve_tex_entry(tpath, tex_lookup) if tpath else None
+            if tinfo:
+                specs[item_id] = {"kind": "2d", "texture": tinfo}
+                continue
+        bp_comp = comps.get("minecraft:block_placer")
+        if isinstance(bp_comp, dict) and isinstance(bp_comp.get("block"), str):
+            blk_spec = specs.get(bp_comp["block"]) or _resolve_block(bp_comp["block"])
+            if blk_spec:
+                specs[item_id] = blk_spec
+
+    return specs, models_3d
+
+
 def _extract_generic_rp_panel_bundle(
     root_dir: Path,
     desc: dict[str, Any],
@@ -1674,18 +1873,18 @@ def _extract_generic_rp_panel_bundle(
     if script_pages and len(script_pages) != len(bg_pages):
         script_pages = None
 
-    # Build item/block icon stem lookup (preferring /items/ over /blocks/)
+    addon_icon_specs: dict[str, dict[str, Any]] = {}
+    all_block_models_3d: dict[str, dict[str, Any]] = {}
+    used_block_models_3d: dict[str, dict[str, Any]] = {}
     icon_by_stem: dict[str, dict[str, Any]] = {}
     if script_pages:
+        addon_icon_specs, all_block_models_3d = _build_addon_item_icon_index(root_dir, tex_lookup)
         for tpath_low, tinfo in tex_lookup.items():
             stem = Path(tpath_low).stem.lower()
             is_item = "/items/" in f"/{tpath_low}"
-            is_block = "/blocks/" in f"/{tpath_low}"
             if stem not in icon_by_stem:
                 icon_by_stem[stem] = tinfo
             elif is_item and "/items/" not in f"/{icon_by_stem[stem].get('pack_rel_path', '').lower()}":
-                icon_by_stem[stem] = tinfo
-            elif is_block and "/items/" not in f"/{icon_by_stem[stem].get('pack_rel_path', '').lower()}" and "/blocks/" not in f"/{icon_by_stem[stem].get('pack_rel_path', '').lower()}":
                 icon_by_stem[stem] = tinfo
 
     # Pre-compute panel keys by index so script buttons (`go`, `page`, `home`, `back`) can target exact keys
@@ -1784,18 +1983,33 @@ def _extract_generic_rp_panel_bundle(
                         "hidden_default": False,
                     }
                 )
-            # Add 2D RP item icons on the page (skip 64x64+ 3D block UV unwrap sheets that require 3D block rendering)
+            # Add 2D item icons, 3D isometric custom block icons, and vanilla recipe item icons
             for ic_i, ic_raw in enumerate(sp.get("i") or []):
                 if not isinstance(ic_raw, list) or len(ic_raw) < 4 or not isinstance(ic_raw[3], str):
                     continue
                 cx, cy, sz, item_id = float(ic_raw[0]), float(ic_raw[1]), float(ic_raw[2]), ic_raw[3]
                 short = item_id.split(":")[-1].lower()
+                ix = ox + cx - sz / 2.0
+                iy = oy + cy - sz / 2.0
                 if item_id.startswith("minecraft:"):
+                    page_slots.append(
+                        {
+                            "id": f"vanilla_{ic_i}_{short}",
+                            "x": ix,
+                            "y": iy,
+                            "w": sz,
+                            "h": sz,
+                            "kind": "vanilla",
+                            "vanilla_item": short,
+                            "options": [],
+                            "default_idx": 0,
+                        }
+                    )
                     page_buttons.append(
                         {
                             "id": f"原版材料: {short}",
-                            "x": ox + cx - sz / 2.0,
-                            "y": oy + cy - sz / 2.0,
+                            "x": ix,
+                            "y": iy,
                             "w": sz,
                             "h": sz,
                             "target_panel": None,
@@ -1807,24 +2021,55 @@ def _extract_generic_rp_panel_bundle(
                         }
                     )
                     continue
-                icon_tex = icon_by_stem.get(short)
-                if icon_tex:
-                    rel_low = f"/{str(icon_tex.get('pack_rel_path') or '').lower()}"
-                    iw = int(icon_tex.get("width") or 0)
-                    ih = int(icon_tex.get("height") or 0)
-                    if "/items/" in rel_low or (0 < iw <= 32 and 0 < ih <= 32):
+
+                spec = addon_icon_specs.get(item_id)
+                if spec and spec["kind"] == "block3d":
+                    mkey = spec["model_3d_key"]
+                    if mkey in all_block_models_3d:
+                        used_block_models_3d[mkey] = all_block_models_3d[mkey]
                         page_slots.append(
                             {
-                                "id": f"icon_{ic_i}_{short}",
-                                "x": ox + cx - sz / 2.0,
-                                "y": oy + cy - sz / 2.0,
+                                "id": f"icon3d_{ic_i}_{short}",
+                                "x": ix,
+                                "y": iy,
                                 "w": sz,
                                 "h": sz,
-                                "kind": "value",
-                                "options": [icon_tex],
+                                "kind": "block3d",
+                                "model_3d_key": mkey,
+                                "options": [spec["texture"]],
                                 "default_idx": 0,
                             }
                         )
+                        continue
+                if spec and spec["kind"] == "2d":
+                    page_slots.append(
+                        {
+                            "id": f"icon_{ic_i}_{short}",
+                            "x": ix,
+                            "y": iy,
+                            "w": sz,
+                            "h": sz,
+                            "kind": "value",
+                            "options": [spec["texture"]],
+                            "default_idx": 0,
+                        }
+                    )
+                    continue
+                # Fallback: 2D /items/ texture by stem
+                icon_tex = icon_by_stem.get(short)
+                if icon_tex and "/items/" in f"/{str(icon_tex.get('pack_rel_path') or '').lower()}":
+                    page_slots.append(
+                        {
+                            "id": f"icon_{ic_i}_{short}",
+                            "x": ix,
+                            "y": iy,
+                            "w": sz,
+                            "h": sz,
+                            "kind": "value",
+                            "options": [icon_tex],
+                            "default_idx": 0,
+                        }
+                    )
 
         panels_out[pkey] = {
             "key": pkey,
@@ -1842,7 +2087,7 @@ def _extract_generic_rp_panel_bundle(
         }
 
     home_key = next(iter(panels_out.keys()))
-    return {
+    out_bundle: dict[str, Any] = {
         "mode": "floating_panel",
         "identifier": ident,
         "home_panel": home_key,
@@ -1850,6 +2095,9 @@ def _extract_generic_rp_panel_bundle(
         "default_locale": "default",
         "panels": panels_out,
     }
+    if used_block_models_3d:
+        out_bundle["block_models_3d"] = used_block_models_3d
+    return out_bundle
 
 
 def extract_interactive_guidebook(
