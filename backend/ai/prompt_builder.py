@@ -43,6 +43,7 @@ STRICT OUTPUT REQUIREMENT:
 4. Preserve all non-text sprites, icons, frames, and borders verbatim from `orig_arr`.
 5. NEVER wrap text rendering in a silent `try/except` that falls back to saving the unmodified original image — let exceptions surface clearly, and ensure every English text region is visibly replaced with Chinese pixels.
 6. Strictly match the original English text style: inspect the original pixels first — if the original text has NO shadow, keep `shadow=None` and NEVER invent drop shadows; only pass `shadow=(r,g,b)` and matching `shadow_offset` when the original text visibly has a shadow. Always match the original foreground colors from `orig_arr`.
+7. Preserve the original text alpha: if text pixels are semi-transparent, render with the same RGBA alpha (`fill=(r,g,b,a)`); never brighten or force alpha to 255.
 """.strip()
 
 
@@ -55,6 +56,124 @@ def build_system_prompt(skill_contents: list[tuple[str, str]]) -> str:
     for name, content in skill_contents:
         parts.append(f"\n\n=== Active SKILL: {name} ===\n{content.strip()}")
     return "\n\n".join(parts)
+
+
+def _line_runs(profile: "np.ndarray", min_pixels: int) -> list[tuple[int, int]]:
+    runs: list[tuple[int, int]] = []
+    start = None
+    for i, v in enumerate(profile):
+        if v >= min_pixels and start is None:
+            start = i
+        elif v < min_pixels and start is not None:
+            runs.append((start, i))
+            start = None
+    if start is not None:
+        runs.append((start, len(profile)))
+    return runs
+
+
+def detect_texture_traits(png_path: Path, uv_slices: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Cheap heuristics used to tell the model which specialized SKILLs apply.
+
+    Returns a dict with boolean flags ``low_alpha_text``, ``dense_small_text``,
+    ``uv_sliced``, ``nineslice`` and supporting numbers. Never raises.
+    """
+    traits: dict[str, Any] = {
+        "low_alpha_text": False,
+        "dense_small_text": False,
+        "uv_sliced": bool(uv_slices),
+        "nineslice": False,
+    }
+    if uv_slices and any(s.get("nineslice_size") is not None for s in uv_slices if isinstance(s, dict)):
+        traits["nineslice"] = True
+    try:
+        sidecar = png_path.with_suffix(".json")
+        if sidecar.exists():
+            raw = sidecar.read_text(encoding="utf-8", errors="replace")
+            if "nineslice_size" in raw:
+                traits["nineslice"] = True
+                try:
+                    traits["nineslice_size"] = json.loads(raw).get("nineslice_size")
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    try:
+        import numpy as np
+
+        with Image.open(png_path) as im:
+            arr = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+    except Exception:
+        return traits
+
+    alpha = arr[..., 3]
+    visible = alpha > 0
+    n_vis = int(visible.sum())
+    if n_vis == 0:
+        return traits
+
+    # --- low alpha: a meaningful share of visible pixels sits clearly below opaque
+    vis_alpha = alpha[visible]
+    semi = (vis_alpha >= 16) & (vis_alpha <= 200)
+    semi_ratio = float(semi.mean())
+    traits["semi_alpha_ratio"] = round(semi_ratio, 3)
+    if semi.sum() >= 30:
+        vals, counts = np.unique(vis_alpha[semi], return_counts=True)
+        top = vals[np.argsort(counts)[::-1][:3]].tolist()
+        traits["dominant_semi_alphas"] = [int(v) for v in top]
+    if semi_ratio >= 0.25 and semi.sum() >= 30:
+        traits["low_alpha_text"] = True
+
+    # --- foreground mask: on mostly-transparent sheets use alpha; otherwise use
+    # distance from the dominant background color.
+    if n_vis / alpha.size < 0.6:
+        fg = visible
+    else:
+        rgb = arr[..., :3].astype(np.int16)
+        q = (rgb // 16).reshape(-1, 3)
+        keys = q[:, 0] * 256 + q[:, 1] * 16 + q[:, 2]
+        mode_key = int(np.bincount(keys).argmax())
+        bg = np.array([mode_key // 256, (mode_key // 16) % 16, mode_key % 16]) * 16 + 8
+        fg = (np.abs(rgb - bg).sum(axis=2) > 90) & visible
+
+    # --- dense small text: many short, tightly pitched horizontal runs
+    h, w = fg.shape
+    row_profile = fg.sum(axis=1)
+    runs = [r for r in _line_runs(row_profile, max(2, w // 64)) if 3 <= r[1] - r[0] <= 14]
+    if len(runs) >= 4:
+        heights = sorted(r[1] - r[0] for r in runs)
+        pitches = sorted(runs[i + 1][0] - runs[i][0] for i in range(len(runs) - 1))
+        med_h = heights[len(heights) // 2]
+        med_p = pitches[len(pitches) // 2]
+        traits["median_line_height"] = int(med_h)
+        traits["median_line_pitch"] = int(med_p)
+        traits["line_count_estimate"] = len(runs)
+        if med_h <= 7 and med_p <= 10 and len(runs) >= 6:
+            traits["dense_small_text"] = True
+    return traits
+
+
+def format_texture_traits(traits: dict[str, Any]) -> str:
+    lines: list[str] = []
+    if traits.get("dense_small_text"):
+        lines.append(
+            f"- `dense_small_text`：文字密集且字号小（行高≈{traits.get('median_line_height')}px，"
+            f"行距≈{traits.get('median_line_pitch')}px，约 {traits.get('line_count_estimate')} 行）→ 启用 mcbe-dense-small-text"
+        )
+    if traits.get("low_alpha_text"):
+        lines.append(
+            f"- `low_alpha_text`：{traits.get('semi_alpha_ratio', 0) * 100:.0f}% 可见像素为半透明，"
+            f"主要 alpha 值 {traits.get('dominant_semi_alphas', [])} → 若这些半透明像素是文字（而非半透明底板），启用 mcbe-low-alpha-text（保持原 alpha，禁止提亮）"
+        )
+    if traits.get("nineslice"):
+        ns = traits.get("nineslice_size")
+        lines.append(f"- `nineslice`：存在九宫格拉伸配置{f'（nineslice_size={ns}）' if ns is not None else ''} → 启用 mcbe-sliced-ui-regions B 节")
+    if traits.get("uv_sliced"):
+        lines.append("- `uv_sliced`：JSON UI 按 UV 切片裁剪显示 → 启用 mcbe-sliced-ui-regions A 节")
+    if not lines:
+        return "- 未检测到特殊特征：仅按核心 SKILL 处理，特化 SKILL 请忽略（除非你从图像中明确看出符合其 Activation Check）。"
+    return "\n".join(lines)
 
 
 def build_initial_localization_request(
@@ -76,12 +195,16 @@ def build_initial_localization_request(
         else "（无附加 .lang 词条）"
     )
     uv_text = json.dumps(uv_slices[:80], ensure_ascii=False, indent=2) if uv_slices else "（未提供 UV 切片，请根据图像布局自动对齐）"
+    traits_text = format_texture_traits(detect_texture_traits(orig_png_path, uv_slices))
 
     user_text = f"""请为以下 MCBE 贴图编写完整的 1-bit 像素汉化 Python 脚本：
 
 - 贴图路径：`{pack_rel_path}`
 - 图像尺寸：`{width} × {height}` px (RGBA)
 - 本地可用字体：{', '.join(available_fonts) if available_fonts else '未检测到字体'}
+
+### 检测到的贴图特征（自动启发式，请结合图像核实）
+{traits_text}
 
 ### UV 切片边界约束（严禁文字跨界溢出）
 ```json
