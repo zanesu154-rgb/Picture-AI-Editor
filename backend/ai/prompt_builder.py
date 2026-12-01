@@ -104,53 +104,53 @@ def detect_texture_traits(png_path: Path, uv_slices: list[dict[str, Any]] | None
 
         with Image.open(png_path) as im:
             arr = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+
+        alpha = arr[..., 3]
+        visible = alpha > 0
+        n_vis = int(visible.sum())
+        if n_vis == 0:
+            return traits
+
+        # --- low alpha: a meaningful share of visible pixels sits clearly below opaque
+        vis_alpha = alpha[visible]
+        semi = (vis_alpha >= 16) & (vis_alpha <= 200)
+        semi_ratio = float(semi.mean())
+        traits["semi_alpha_ratio"] = round(semi_ratio, 3)
+        if semi.sum() >= 30:
+            vals, counts = np.unique(vis_alpha[semi], return_counts=True)
+            top = vals[np.argsort(counts)[::-1][:3]].tolist()
+            traits["dominant_semi_alphas"] = [int(v) for v in top]
+        if semi_ratio >= 0.25 and semi.sum() >= 30:
+            traits["low_alpha_text"] = True
+
+        # --- foreground mask: on mostly-transparent sheets use alpha; otherwise use
+        # distance from the dominant background color.
+        if n_vis / alpha.size < 0.6:
+            fg = visible
+        else:
+            rgb = arr[..., :3].astype(np.int16)
+            q = (rgb // 16).reshape(-1, 3)
+            keys = q[:, 0] * 256 + q[:, 1] * 16 + q[:, 2]
+            mode_key = int(np.bincount(keys).argmax())
+            bg = np.array([mode_key // 256, (mode_key // 16) % 16, mode_key % 16]) * 16 + 8
+            fg = (np.abs(rgb - bg).sum(axis=2) > 90) & visible
+
+        # --- dense small text: many short, tightly pitched horizontal runs
+        h, w = fg.shape
+        row_profile = fg.sum(axis=1)
+        runs = [r for r in _line_runs(row_profile, max(2, w // 64)) if 3 <= r[1] - r[0] <= 14]
+        if len(runs) >= 4:
+            heights = sorted(r[1] - r[0] for r in runs)
+            pitches = sorted(runs[i + 1][0] - runs[i][0] for i in range(len(runs) - 1))
+            med_h = heights[len(heights) // 2]
+            med_p = pitches[len(pitches) // 2]
+            traits["median_line_height"] = int(med_h)
+            traits["median_line_pitch"] = int(med_p)
+            traits["line_count_estimate"] = len(runs)
+            if med_h <= 7 and med_p <= 10 and len(runs) >= 6:
+                traits["dense_small_text"] = True
     except Exception:
         return traits
-
-    alpha = arr[..., 3]
-    visible = alpha > 0
-    n_vis = int(visible.sum())
-    if n_vis == 0:
-        return traits
-
-    # --- low alpha: a meaningful share of visible pixels sits clearly below opaque
-    vis_alpha = alpha[visible]
-    semi = (vis_alpha >= 16) & (vis_alpha <= 200)
-    semi_ratio = float(semi.mean())
-    traits["semi_alpha_ratio"] = round(semi_ratio, 3)
-    if semi.sum() >= 30:
-        vals, counts = np.unique(vis_alpha[semi], return_counts=True)
-        top = vals[np.argsort(counts)[::-1][:3]].tolist()
-        traits["dominant_semi_alphas"] = [int(v) for v in top]
-    if semi_ratio >= 0.25 and semi.sum() >= 30:
-        traits["low_alpha_text"] = True
-
-    # --- foreground mask: on mostly-transparent sheets use alpha; otherwise use
-    # distance from the dominant background color.
-    if n_vis / alpha.size < 0.6:
-        fg = visible
-    else:
-        rgb = arr[..., :3].astype(np.int16)
-        q = (rgb // 16).reshape(-1, 3)
-        keys = q[:, 0] * 256 + q[:, 1] * 16 + q[:, 2]
-        mode_key = int(np.bincount(keys).argmax())
-        bg = np.array([mode_key // 256, (mode_key // 16) % 16, mode_key % 16]) * 16 + 8
-        fg = (np.abs(rgb - bg).sum(axis=2) > 90) & visible
-
-    # --- dense small text: many short, tightly pitched horizontal runs
-    h, w = fg.shape
-    row_profile = fg.sum(axis=1)
-    runs = [r for r in _line_runs(row_profile, max(2, w // 64)) if 3 <= r[1] - r[0] <= 14]
-    if len(runs) >= 4:
-        heights = sorted(r[1] - r[0] for r in runs)
-        pitches = sorted(runs[i + 1][0] - runs[i][0] for i in range(len(runs) - 1))
-        med_h = heights[len(heights) // 2]
-        med_p = pitches[len(pitches) // 2]
-        traits["median_line_height"] = int(med_h)
-        traits["median_line_pitch"] = int(med_p)
-        traits["line_count_estimate"] = len(runs)
-        if med_h <= 7 and med_p <= 10 and len(runs) >= 6:
-            traits["dense_small_text"] = True
     return traits
 
 

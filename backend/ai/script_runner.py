@@ -87,12 +87,19 @@ def execute_localization_script(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
+        stdout_str = (
+            exc.stdout.decode("utf-8", errors="replace")
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout or "")
+        )
         return ScriptRunResult(
             ok=False,
-            stdout=(exc.stdout or "") if isinstance(exc.stdout, str) else "",
+            stdout=stdout_str,
             stderr=f"脚本执行超时（>{timeout}s）",
             output_png_path=None,
             diff_png_path=None,
@@ -122,7 +129,19 @@ def execute_localization_script(
             audit_issues=[],
         )
 
-    diff_stats = make_diff_image(orig_png_path, output_png_path, diff_png_path)
+    try:
+        diff_stats = make_diff_image(orig_png_path, output_png_path, diff_png_path)
+    except Exception as exc:
+        return ScriptRunResult(
+            ok=False,
+            stdout=proc.stdout,
+            stderr=f"生成的 OUTPUT_PNG 无法解析为有效图片 ({type(exc).__name__}): {exc}",
+            output_png_path=None,
+            diff_png_path=None,
+            diff_stats={},
+            audit_issues=[],
+        )
+
     if int(diff_stats.get("changed_pixels") or 0) == 0:
         return ScriptRunResult(
             ok=False,
@@ -138,7 +157,10 @@ def execute_localization_script(
             audit_issues=[],
         )
 
-    audit_issues = audit_custom_uv_slices(orig_png_path, output_png_path, uv_slices or [])
+    try:
+        audit_issues = audit_custom_uv_slices(orig_png_path, output_png_path, uv_slices or [])
+    except Exception:
+        audit_issues = []
 
     return ScriptRunResult(
         ok=True,
