@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from backend.ai.llm_client import call_vision_llm
+from backend.ai.llm_client import call_vision_llm_detailed
 from backend.ai.prompt_builder import (
     build_error_fix_request,
     build_initial_localization_request,
@@ -25,6 +26,15 @@ from backend.routers.settings import get_active_llm_profile
 from backend.routers.skills import get_enabled_skills
 
 router = APIRouter(prefix="/api/projects/{project_id}/textures/{texture_id}", tags=["workbench"])
+
+_CODE_FENCE_RE = re.compile(r"```[\w-]*\n[\s\S]*?```", re.MULTILINE)
+
+
+def _extract_prose_reply(raw_reply: str) -> str:
+    """Return natural-language explanation outside fenced code blocks."""
+    prose = _CODE_FENCE_RE.sub("", raw_reply or "").strip()
+    prose = re.sub(r"\n{3,}", "\n\n", prose)
+    return prose
 
 
 class GenerateBody(BaseModel):
@@ -216,11 +226,13 @@ async def generate_localization(project_id: str, texture_id: str, body: Generate
     )
 
     try:
-        llm_reply = await call_vision_llm(profile, system_prompt, user_text, images)
+        llm_res = await call_vision_llm_detailed(profile, system_prompt, user_text, images)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"调用大模型失败: {exc}") from exc
 
-    script_code = extract_python_code(llm_reply)
+    thinking_parts = [llm_res.thinking] if llm_res.thinking else []
+    reply_prose = _extract_prose_reply(llm_res.text)
+    script_code = extract_python_code(llm_res.text)
     v_num = _next_version_num(texture_id)
     v_id = uuid.uuid4().hex[:10]
     v_dir = PROJECTS_DIR / project_id / "versions" / texture_id / f"v{v_num}_{v_id}"
@@ -229,16 +241,28 @@ async def generate_localization(project_id: str, texture_id: str, body: Generate
     diff_png = v_dir / "diff.png"
 
     run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
+    retried = False
 
     # Optional single automatic retry on Python runtime/syntax error or 0-pixel no-op
     if not run_res.ok and body.auto_retry_on_error:
+        retried = True
+        first_err = run_res.stderr.strip()
         fix_prompt, _ = build_error_fix_request(script_code, run_res.stderr)
         try:
-            fix_reply = await call_vision_llm(profile, system_prompt, fix_prompt, images)
-            script_code = extract_python_code(fix_reply)
+            fix_res = await call_vision_llm_detailed(profile, system_prompt, fix_prompt, images)
+            if fix_res.thinking:
+                thinking_parts.append(f"[自动纠错重试思考]\n{fix_res.thinking}")
+            elif first_err:
+                thinking_parts.append(f"[自动纠错重试]\n首次执行报错：\n{first_err[:400]}")
+            fix_prose = _extract_prose_reply(fix_res.text)
+            if fix_prose:
+                reply_prose = fix_prose
+            script_code = extract_python_code(fix_res.text)
             run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
         except Exception:
             pass
+
+    combined_thinking = "\n\n".join(p for p in thinking_parts if p).strip()
 
     if not run_res.ok:
         return {
@@ -246,6 +270,9 @@ async def generate_localization(project_id: str, texture_id: str, body: Generate
             "script_code": script_code,
             "stdout": run_res.stdout,
             "stderr": run_res.stderr,
+            "thinking": combined_thinking,
+            "reply_text": reply_prose,
+            "retried": retried,
             "detail": "AI 生成的脚本执行失败，您可以在脚本编辑器中查看报错并手动修改运行。",
         }
 
@@ -263,7 +290,16 @@ async def generate_localization(project_id: str, texture_id: str, body: Generate
         stdout_log=(run_res.stdout + "\n" + run_res.stderr).strip(),
         audit_issues=run_res.audit_issues,
     )
-    return {"ok": True, "version": version, "diff_stats": run_res.diff_stats}
+    return {
+        "ok": True,
+        "version": version,
+        "diff_stats": run_res.diff_stats,
+        "thinking": combined_thinking,
+        "reply_text": reply_prose,
+        "stdout": run_res.stdout,
+        "stderr": run_res.stderr,
+        "retried": retried,
+    }
 
 
 @router.post("/refine")
@@ -301,11 +337,13 @@ async def refine_localization(project_id: str, texture_id: str, body: RefineBody
     )
 
     try:
-        llm_reply = await call_vision_llm(profile, system_prompt, user_text, images)
+        llm_res = await call_vision_llm_detailed(profile, system_prompt, user_text, images)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"调用大模型失败: {exc}") from exc
 
-    script_code = extract_python_code(llm_reply)
+    thinking_parts = [llm_res.thinking] if llm_res.thinking else []
+    reply_prose = _extract_prose_reply(llm_res.text)
+    script_code = extract_python_code(llm_res.text)
     uv_slices = _effective_uv_slices(tex)
     v_num = _next_version_num(texture_id)
     v_id = uuid.uuid4().hex[:10]
@@ -315,14 +353,26 @@ async def refine_localization(project_id: str, texture_id: str, body: RefineBody
     diff_png = v_dir / "diff.png"
 
     run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
+    retried = False
     if not run_res.ok and body.auto_retry_on_error:
+        retried = True
+        first_err = run_res.stderr.strip()
         fix_prompt, _ = build_error_fix_request(script_code, run_res.stderr)
         try:
-            fix_reply = await call_vision_llm(profile, system_prompt, fix_prompt, [])
-            script_code = extract_python_code(fix_reply)
+            fix_res = await call_vision_llm_detailed(profile, system_prompt, fix_prompt, [])
+            if fix_res.thinking:
+                thinking_parts.append(f"[自动纠错重试思考]\n{fix_res.thinking}")
+            elif first_err:
+                thinking_parts.append(f"[自动纠错重试]\n首次执行报错：\n{first_err[:400]}")
+            fix_prose = _extract_prose_reply(fix_res.text)
+            if fix_prose:
+                reply_prose = fix_prose
+            script_code = extract_python_code(fix_res.text)
             run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
         except Exception:
             pass
+
+    combined_thinking = "\n\n".join(p for p in thinking_parts if p).strip()
 
     if not run_res.ok:
         return {
@@ -330,6 +380,9 @@ async def refine_localization(project_id: str, texture_id: str, body: RefineBody
             "script_code": script_code,
             "stdout": run_res.stdout,
             "stderr": run_res.stderr,
+            "thinking": combined_thinking,
+            "reply_text": reply_prose,
+            "retried": retried,
             "detail": "返修脚本执行失败，请在脚本编辑器中检查错误。",
         }
 
@@ -351,7 +404,16 @@ async def refine_localization(project_id: str, texture_id: str, body: RefineBody
         stdout_log=(run_res.stdout + "\n" + run_res.stderr).strip(),
         audit_issues=run_res.audit_issues,
     )
-    return {"ok": True, "version": version, "diff_stats": run_res.diff_stats}
+    return {
+        "ok": True,
+        "version": version,
+        "diff_stats": run_res.diff_stats,
+        "thinking": combined_thinking,
+        "reply_text": reply_prose,
+        "stdout": run_res.stdout,
+        "stderr": run_res.stderr,
+        "retried": retried,
+    }
 
 
 @router.post("/run-script")

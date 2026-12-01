@@ -2,10 +2,27 @@
 from __future__ import annotations
 
 import base64
+import re
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
+
+_THINK_TAG_RE = re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE)
+
+
+def _split_think_tags(text: str) -> tuple[str, str]:
+    """Extract <think>...</think> blocks from text, returning (clean_text, extracted_thinking)."""
+    thoughts: list[str] = []
+
+    def _collect(m: re.Match[str]) -> str:
+        inner = m.group(1).strip()
+        if inner:
+            thoughts.append(inner)
+        return ""
+
+    cleaned = _THINK_TAG_RE.sub(_collect, text).strip()
+    return cleaned, "\n\n".join(thoughts)
 
 
 @dataclass
@@ -25,6 +42,27 @@ class LlmProfile:
     max_tokens: int = 8192
 
 
+@dataclass
+class LlmResponse:
+    text: str
+    thinking: str = ""
+
+
+async def call_vision_llm_detailed(
+    profile: LlmProfile,
+    system_prompt: str,
+    user_text: str,
+    images: list[ImageInput] | None = None,
+    timeout: float = 180.0,
+) -> LlmResponse:
+    """Send multimodal request and return both final text and any model thinking/reasoning."""
+    images = images or []
+    provider = profile.provider.lower().strip()
+    if provider == "gemini":
+        return await _call_gemini(profile, system_prompt, user_text, images, timeout)
+    return await _call_openai(profile, system_prompt, user_text, images, timeout)
+
+
 async def call_vision_llm(
     profile: LlmProfile,
     system_prompt: str,
@@ -33,11 +71,8 @@ async def call_vision_llm(
     timeout: float = 180.0,
 ) -> str:
     """Send multimodal (text + PNG images) request to OpenAI-compatible or Gemini native endpoint."""
-    images = images or []
-    provider = profile.provider.lower().strip()
-    if provider == "gemini":
-        return await _call_gemini(profile, system_prompt, user_text, images, timeout)
-    return await _call_openai(profile, system_prompt, user_text, images, timeout)
+    res = await call_vision_llm_detailed(profile, system_prompt, user_text, images, timeout)
+    return res.text
 
 
 async def _call_openai(
@@ -46,7 +81,7 @@ async def _call_openai(
     user_text: str,
     images: list[ImageInput],
     timeout: float,
-) -> str:
+) -> LlmResponse:
     base = profile.base_url.rstrip("/")
     if not base.endswith("/chat/completions"):
         if base.endswith("/v1") or "/v1/" in base:
@@ -104,8 +139,19 @@ async def _call_openai(
     else:
         text_out = str(content).strip()
 
+    reasoning_raw = msg.get("reasoning_content") or msg.get("reasoning") or ""
+    if isinstance(reasoning_raw, list):
+        reasoning_str = "\n".join(
+            p.get("text", "") if isinstance(p, dict) else str(p) for p in reasoning_raw
+        ).strip()
+    else:
+        reasoning_str = str(reasoning_raw).strip()
+
+    text_out, inline_think = _split_think_tags(text_out)
+    thinking = "\n\n".join(t for t in (reasoning_str, inline_think) if t)
+
     if not text_out:
-        has_reasoning = bool(msg.get("reasoning_content") or msg.get("reasoning"))
+        has_reasoning = bool(thinking)
         if finish_reason == "length" and has_reasoning:
             raise RuntimeError(
                 f"模型 {profile.model} 在思考阶段耗尽了 max_tokens ({profile.max_tokens})，未能输出最终 Python 代码。"
@@ -115,7 +161,7 @@ async def _call_openai(
             f"模型 {profile.model} 返回了空内容（finish_reason={finish_reason}）。"
             f"请确认该模型支持视觉多模态输入（image_url），或尝试切换为 Gemini / GPT-4o / Claude / Qwen-VL 等视觉模型。"
         )
-    return text_out
+    return LlmResponse(text=text_out, thinking=thinking)
 
 
 async def _call_gemini(
@@ -124,7 +170,7 @@ async def _call_gemini(
     user_text: str,
     images: list[ImageInput],
     timeout: float,
-) -> str:
+) -> LlmResponse:
     base = profile.base_url.rstrip("/") or "https://generativelanguage.googleapis.com"
     model = profile.model.removeprefix("models/")
     if "/v1beta" in base or "/v1/" in base:
@@ -165,7 +211,19 @@ async def _call_gemini(
     if not candidates:
         raise RuntimeError(f"Gemini 返回空 candidates: {str(data)[:500]}")
     out_parts = candidates[0].get("content", {}).get("parts") or []
-    return "\n".join(p.get("text", "") for p in out_parts if isinstance(p, dict) and "text" in p)
+    thought_parts: list[str] = []
+    text_parts: list[str] = []
+    for p in out_parts:
+        if not isinstance(p, dict) or "text" not in p:
+            continue
+        if p.get("thought"):
+            thought_parts.append(str(p.get("text", "")))
+        else:
+            text_parts.append(str(p.get("text", "")))
+    raw_text = "\n".join(text_parts).strip()
+    clean_text, inline_think = _split_think_tags(raw_text)
+    thinking = "\n\n".join(t for t in ("\n".join(thought_parts).strip(), inline_think) if t)
+    return LlmResponse(text=clean_text, thinking=thinking)
 
 
 async def test_llm_connection(profile: LlmProfile) -> dict[str, Any]:

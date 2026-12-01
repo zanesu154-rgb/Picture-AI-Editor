@@ -10,6 +10,7 @@ import {
   Type,
 } from 'lucide-react';
 import {
+  AgentTurnResult,
   AnnotationBox,
   api,
   ApiProfile,
@@ -134,8 +135,8 @@ export default function App() {
     }
   }, [project?.id, selectedTexId]);
 
-  const handleGenerate = async (instruction: string) => {
-    if (!project || !selectedTexture) return;
+  const handleGenerate = async (instruction: string): Promise<AgentTurnResult> => {
+    if (!project || !selectedTexture) return { ok: false, detail: '未选择贴图' };
     setBusy(true);
     setLastError('');
     try {
@@ -146,23 +147,26 @@ export default function App() {
       if (!res.ok) {
         if (res.script_code) setScriptCode(res.script_code);
         setLastError(res.stderr || res.detail || '脚本执行失败');
-        notify('AI 脚本执行报错，请检查右侧脚本面板');
-        return;
+        notify('AI 脚本执行报错，可在对话或脚本面板查看详情');
+        return res;
       }
       await openProject(project.id, selectedTexture.id);
       await loadVersions(project.id, selectedTexture.id);
       if (res.version) setScriptCode(res.version.script_code);
       notify(`已完成汉化并生成 v${res.version?.version_num}`);
+      return res;
     } catch (e) {
-      setLastError((e as Error).message);
-      notify((e as Error).message);
+      const msg = (e as Error).message;
+      setLastError(msg);
+      notify(msg);
+      return { ok: false, detail: msg, stderr: msg };
     } finally {
       setBusy(false);
     }
   };
 
-  const handleRefine = async (extraInstruction: string, currentScript: string) => {
-    if (!project || !selectedTexture) return;
+  const handleRefine = async (extraInstruction: string, currentScript: string): Promise<AgentTurnResult> => {
+    if (!project || !selectedTexture) return { ok: false, detail: '未选择贴图' };
     setBusy(true);
     setLastError('');
     try {
@@ -175,17 +179,20 @@ export default function App() {
       if (!res.ok) {
         if (res.script_code) setScriptCode(res.script_code);
         setLastError(res.stderr || res.detail || '返修脚本执行失败');
-        notify('返修脚本执行报错，请查看脚本面板');
-        return;
+        notify('返修脚本执行报错，可在对话或脚本面板查看详情');
+        return res;
       }
       setAnnotations([]);
       await openProject(project.id, selectedTexture.id);
       await loadVersions(project.id, selectedTexture.id);
       if (res.version) setScriptCode(res.version.script_code);
       notify(`批注返修完成，已更新至 v${res.version?.version_num}`);
+      return res;
     } catch (e) {
-      setLastError((e as Error).message);
-      notify((e as Error).message);
+      const msg = (e as Error).message;
+      setLastError(msg);
+      notify(msg);
+      return { ok: false, detail: msg, stderr: msg };
     } finally {
       setBusy(false);
     }

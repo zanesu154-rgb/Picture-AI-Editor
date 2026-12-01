@@ -84,6 +84,19 @@ export interface TextureItem {
   active_version_id: string | null;
 }
 
+export interface AgentTurnResult {
+  ok: boolean;
+  version?: TextureVersion;
+  diff_stats?: { changed_pixels?: number; total_pixels?: number; changed_ratio?: number };
+  script_code?: string;
+  thinking?: string;
+  reply_text?: string;
+  retried?: boolean;
+  stdout?: string;
+  stderr?: string;
+  detail?: string;
+}
+
 export interface ProjectSummary {
   id: string;
   name: string;
@@ -434,7 +447,11 @@ export const api = {
     req<{
       ok: boolean;
       version?: TextureVersion;
+      diff_stats?: { changed_pixels?: number; total_pixels?: number; changed_ratio?: number };
       script_code?: string;
+      thinking?: string;
+      reply_text?: string;
+      retried?: boolean;
       stderr?: string;
       stdout?: string;
       detail?: string;
@@ -456,8 +473,13 @@ export const api = {
     req<{
       ok: boolean;
       version?: TextureVersion;
+      diff_stats?: { changed_pixels?: number; total_pixels?: number; changed_ratio?: number };
       script_code?: string;
+      thinking?: string;
+      reply_text?: string;
+      retried?: boolean;
       stderr?: string;
+      stdout?: string;
       detail?: string;
     }>(`/api/projects/${projectId}/textures/${textureId}/refine`, {
       method: 'POST',
