@@ -324,10 +324,10 @@ export function BedrockModel3D({
       if (isolatedBone === '__all__' || isolatedBone === bone.name) {
         const boneUrl = (boneTextureUrls && boneTextureUrls[bone.name]) || textureUrl;
         const { doubleMat, frontMat } = getMaterialsForUrl(boneUrl);
+        const boneTw = bone.texture_width || geometry.texture_width;
+        const boneTh = bone.texture_height || geometry.texture_height;
         for (const cube of bone.cubes) {
-          entry.group.add(
-            buildCubeMesh(cube, geometry.texture_width, geometry.texture_height, doubleMat, frontMat, bone.pivot)
-          );
+          entry.group.add(buildCubeMesh(cube, boneTw, boneTh, doubleMat, frontMat, bone.pivot));
         }
       }
     }

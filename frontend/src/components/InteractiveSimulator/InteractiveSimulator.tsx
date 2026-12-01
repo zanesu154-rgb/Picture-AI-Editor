@@ -715,6 +715,24 @@ export function InteractiveSimulator({ open, projectId, identifier, displayName,
                       geometry={bundle.geometry_3d}
                       textureUrl={curFlipTexUrl}
                       boneTextureUrls={(() => {
+                        if (bundle.cover_bone_names?.length && bundle.cover_texture) {
+                          const cov =
+                            useLocalized && bundle.cover_texture.active_version_id
+                              ? api.versionImageUrl(
+                                  projectId,
+                                  bundle.cover_texture.id,
+                                  bundle.cover_texture.active_version_id
+                                )
+                              : api.originalImageUrl(projectId, bundle.cover_texture.id);
+                          const map: Record<string, string> = {};
+                          for (const bn of bundle.cover_bone_names) {
+                            map[bn] = cov;
+                          }
+                          for (const bn of bundle.page_bone_names || []) {
+                            map[bn] = curFlipTexUrl;
+                          }
+                          return map;
+                        }
                         if (!bundle.is_spread) return undefined;
                         const pageUrl = (p: typeof currentFlipPage | undefined) =>
                           p

@@ -257,6 +257,8 @@ export interface InteractiveGuidebookBundle {
   pages?: FlipbookPage[];
   base_pages?: FlipbookPage[];
   cover_texture?: FloatingPanelTexRef | null;
+  cover_bone_names?: string[];
+  page_bone_names?: string[];
   is_spread?: boolean;
   locales?: string[];
   default_locale?: string;
@@ -274,6 +276,8 @@ export interface BedrockGeo3D {
     parent: string | null;
     pivot: [number, number, number];
     rotation: [number, number, number];
+    texture_width?: number;
+    texture_height?: number;
     cubes: {
       origin: [number, number, number];
       size: [number, number, number];

@@ -599,6 +599,104 @@ def _apply_open_book_pose(root_dir: Path, desc: dict[str, Any], geometry_3d: dic
                 return
 
 
+def _find_geo_by_id(root_dir: Path, geo_id: str) -> dict[str, Any] | None:
+    if not geo_id:
+        return None
+    for p in root_dir.rglob("*.json"):
+        rel = p.relative_to(root_dir).as_posix().lower()
+        if not (rel.endswith(".geo.json") or "/models/" in f"/{rel}" or rel.startswith("models/")):
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        if geo_id not in txt:
+            continue
+        res = parse_jsonc(txt)
+        if isinstance(res.data, dict):
+            geo = _extract_full_3d_geo(res.data, geo_id)
+            if geo:
+                return geo
+    return None
+
+
+def _extract_rc_page_overlay(
+    root_dir: Path,
+    desc: dict[str, Any],
+    geometries: dict[str, str],
+) -> tuple[str | None, list[str]]:
+    """Detect a secondary render controller that renders page textures onto a separate overlay geometry.
+
+    Example: Norse Legends `ac_nl:guide_book` renders `geometry.ac_nl.guide_book` (128x128 cover + instructions)
+    via `controller.render.default`, plus `geometry.ac_nl.guide_book_page` (420x256 pages `p1..p5`) via
+    `controller.render.ac_nl.guide_book`.
+    Returns `(overlay_geo_id, ordered_page_tex_keys)`.
+    """
+    rc_entries = desc.get("render_controllers")
+    if not isinstance(rc_entries, list) or len(geometries) < 2:
+        return None, []
+
+    rc_ids: list[str] = []
+    has_default_rc = False
+    for entry in rc_entries:
+        rid = entry if isinstance(entry, str) else (next(iter(entry.keys())) if isinstance(entry, dict) and entry else "")
+        if not rid:
+            continue
+        if rid == "controller.render.default":
+            has_default_rc = True
+        else:
+            rc_ids.append(rid)
+
+    if not has_default_rc or not rc_ids:
+        return None, []
+
+    default_geo_id = geometries.get("default") if isinstance(geometries.get("default"), str) else ""
+    if not default_geo_id:
+        return None, []
+
+    for p in root_dir.rglob("*.json"):
+        rel = p.relative_to(root_dir).as_posix().lower()
+        if "/render_controllers/" not in f"/{rel}" and not rel.startswith("render_controllers/"):
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        if not any(rid in txt for rid in rc_ids):
+            continue
+        res = parse_jsonc(txt)
+        rc_map = (res.data or {}).get("render_controllers") if isinstance(res.data, dict) else None
+        if not isinstance(rc_map, dict):
+            continue
+        for rid in rc_ids:
+            rc = rc_map.get(rid)
+            if not isinstance(rc, dict):
+                continue
+            geo_expr = str(rc.get("geometry") or "").strip()
+            m_geo = re.match(r"^[Gg]eometry\.([\w-]+)$", geo_expr)
+            if not m_geo:
+                continue
+            gkey = m_geo.group(1)
+            overlay_gid = geometries.get(gkey)
+            if not isinstance(overlay_gid, str) or not overlay_gid or overlay_gid == default_geo_id:
+                continue
+
+            # Extract ordered page texture keys from arrays.textures or textures
+            page_keys: list[str] = []
+            arrays = rc.get("arrays") if isinstance(rc.get("arrays"), dict) else {}
+            tex_arrays = arrays.get("textures") if isinstance(arrays.get("textures"), dict) else {}
+            for arr_vals in tex_arrays.values():
+                if isinstance(arr_vals, list):
+                    for item in arr_vals:
+                        if isinstance(item, str):
+                            mt = re.match(r"^[Tt]exture\.([\w-]+)$", item.strip())
+                            if mt and mt.group(1) not in page_keys:
+                                page_keys.append(mt.group(1))
+            if not page_keys:
+                for item in rc.get("textures") or []:
+                    if isinstance(item, str):
+                        mt = re.match(r"^[Tt]exture\.([\w-]+)$", item.strip())
+                        if mt and mt.group(1) not in page_keys:
+                            page_keys.append(mt.group(1))
+            if page_keys:
+                return overlay_gid, page_keys
+    return None, []
+
+
 def _extract_flipbook_bundle(
     root_dir: Path,
     desc: dict[str, Any],
@@ -609,33 +707,51 @@ def _extract_flipbook_bundle(
     textures: dict[str, str] = desc.get("textures") or {}
     geometries: dict[str, str] = desc.get("geometry") or {}
 
-    # Pick primary 3D page geometry (`pages` > `default` > first non-empty)
-    geo_id = ""
-    for pref in ("pages", "default", "book"):
-        if isinstance(geometries.get(pref), str) and geometries[pref]:
-            geo_id = geometries[pref]
-            break
-    if not geo_id:
-        for gv in geometries.values():
-            if isinstance(gv, str) and gv:
-                geo_id = gv
-                break
+    overlay_geo_id, rc_page_keys = _extract_rc_page_overlay(root_dir, desc, geometries)
 
-    geometry_3d: dict[str, Any] | None = None
-    if geo_id:
-        for p in root_dir.rglob("*.json"):
-            rel = p.relative_to(root_dir).as_posix().lower()
-            if not (rel.endswith(".geo.json") or "/models/" in f"/{rel}" or rel.startswith("models/")):
-                continue
-            txt = p.read_text(encoding="utf-8", errors="replace")
-            if geo_id not in txt:
-                continue
-            res = parse_jsonc(txt)
-            if isinstance(res.data, dict):
-                geometry_3d = _extract_full_3d_geo(res.data, geo_id)
-                if geometry_3d:
-                    _apply_open_book_pose(root_dir, desc, geometry_3d)
+    # Pick primary 3D geometry (`default` when dual-geometry overlay exists; else `pages` > `default` > `book`)
+    geo_id = ""
+    if overlay_geo_id and isinstance(geometries.get("default"), str) and geometries["default"]:
+        geo_id = geometries["default"]
+    else:
+        for pref in ("pages", "default", "book"):
+            if isinstance(geometries.get(pref), str) and geometries[pref]:
+                geo_id = geometries[pref]
+                break
+        if not geo_id:
+            for gv in geometries.values():
+                if isinstance(gv, str) and gv:
+                    geo_id = gv
                     break
+
+    geometry_3d: dict[str, Any] | None = _find_geo_by_id(root_dir, geo_id)
+    if geometry_3d:
+        _apply_open_book_pose(root_dir, desc, geometry_3d)
+
+    cover_bone_names: list[str] = []
+    page_bone_names: list[str] = []
+    has_dual_geo_overlay = False
+    if geometry_3d and overlay_geo_id:
+        overlay_geo = _find_geo_by_id(root_dir, overlay_geo_id)
+        if overlay_geo:
+            _apply_open_book_pose(root_dir, desc, overlay_geo)
+            has_dual_geo_overlay = True
+            cover_bone_names = [b["name"] for b in (geometry_3d.get("bones") or []) if b.get("cubes")]
+            ov_tw = int(overlay_geo.get("texture_width") or geometry_3d["texture_width"])
+            ov_th = int(overlay_geo.get("texture_height") or geometry_3d["texture_height"])
+            for b in overlay_geo.get("bones") or []:
+                new_name = f"{b['name']}__page"
+                new_parent = f"{b['parent']}__page" if b.get("parent") else None
+                merged_bone = {
+                    **b,
+                    "name": new_name,
+                    "parent": new_parent,
+                    "texture_width": ov_tw,
+                    "texture_height": ov_th,
+                }
+                geometry_3d["bones"].append(merged_bone)
+                if b.get("cubes"):
+                    page_bone_names.append(new_name)
 
     # Collect page textures (filtering out UI cursor/highlight/empty/item-icon helpers)
     skip_keys = {"cursor", "cursor_open", "cursor_point", "cursor_pad", "highlight", "keys", "empty", "icon"}
@@ -655,8 +771,11 @@ def _extract_flipbook_bundle(
         tinfo = _resolve_tex_entry(tv, tex_lookup)
         if not tinfo:
             continue
-        if low_k == "cover" or low_v.endswith("/cover") or low_v.endswith("_cover"):
+        # When dual-geometry overlay is active, `default` is the base cover/frame texture, not a flipbook page
+        if (has_dual_geo_overlay and low_k == "default") or low_k == "cover" or low_v.endswith("/cover") or low_v.endswith("_cover"):
             cover_texture = tinfo
+            continue
+        if has_dual_geo_overlay and rc_page_keys and tk not in rc_page_keys:
             continue
         parts = tinfo["pack_rel_path"].lower().split("/")
         locale = "default"
@@ -686,7 +805,11 @@ def _extract_flipbook_bundle(
         base_pages = []
         locales_found.add("default")
 
-    pages.sort(key=lambda x: (x["locale"], _natural_key(x["label"]), _natural_key(x["key"])))
+    if has_dual_geo_overlay and rc_page_keys:
+        order_map = {k: idx for idx, k in enumerate(rc_page_keys)}
+        pages.sort(key=lambda x: (x["locale"], order_map.get(x["key"], 9999), _natural_key(x["label"])))
+    else:
+        pages.sort(key=lambda x: (x["locale"], _natural_key(x["label"]), _natural_key(x["key"])))
     base_pages.sort(key=lambda x: (_natural_key(x["label"]), _natural_key(x["key"])))
     locales_sorted = sorted(locales_found)
     # Prefer English or Chinese or default as initial locale
@@ -705,6 +828,8 @@ def _extract_flipbook_bundle(
         "pages": pages,
         "base_pages": base_pages,
         "cover_texture": cover_texture,
+        "cover_bone_names": cover_bone_names,
+        "page_bone_names": page_bone_names,
         "is_spread": is_spread,
         "locales": locales_sorted,
         "default_locale": default_locale,

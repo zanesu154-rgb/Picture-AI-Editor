@@ -156,16 +156,62 @@ def find_3d_model_for_texture(
         matched_entity_id = str(desc.get("identifier", p.stem))
         matched_desc = desc
         sibling_textures = {k: _norm_tex(v) for k, v in textures.items() if isinstance(v, str)}
-        # Pick matching geometry key, or 'default', or first geometry
+        # Pick matching geometry key, or render-controller geometry for matched_key, or 'default', or first geometry
         if matched_key in geometries and isinstance(geometries[matched_key], str):
             matched_geo_id = geometries[matched_key]
-        elif isinstance(geometries.get("default"), str):
-            matched_geo_id = geometries["default"]
         else:
-            for gv in geometries.values():
-                if isinstance(gv, str):
-                    matched_geo_id = gv
-                    break
+            # Check render_controllers to see if Texture.<matched_key> binds to a secondary geometry (e.g. guide_book_page)
+            rc_entries = desc.get("render_controllers")
+            if isinstance(rc_entries, list) and len(geometries) > 1:
+                rc_ids = [
+                    e if isinstance(e, str) else (next(iter(e.keys())) if isinstance(e, dict) and e else "")
+                    for e in rc_entries
+                ]
+                rc_ids = [r for r in rc_ids if r and r != "controller.render.default"]
+                tex_ref_low = f"texture.{matched_key.lower()}"
+                for rcp in root_dir.rglob("*.json"):
+                    rrel = rcp.relative_to(root_dir).as_posix().lower()
+                    if "/render_controllers/" not in f"/{rrel}" and not rrel.startswith("render_controllers/"):
+                        continue
+                    rtxt = rcp.read_text(encoding="utf-8", errors="replace")
+                    if not any(rid in rtxt for rid in rc_ids) or tex_ref_low not in rtxt.lower():
+                        continue
+                    rres = parse_jsonc(rtxt)
+                    rc_map = (rres.data or {}).get("render_controllers") if isinstance(rres.data, dict) else None
+                    if not isinstance(rc_map, dict):
+                        continue
+                    for rid in rc_ids:
+                        rc_obj = rc_map.get(rid)
+                        if not isinstance(rc_obj, dict):
+                            continue
+                        # Verify Texture.<matched_key> appears in this RC's textures or arrays.textures
+                        rc_tex_tokens: list[str] = []
+                        for t_item in rc_obj.get("textures") or []:
+                            if isinstance(t_item, str):
+                                rc_tex_tokens.append(t_item.lower())
+                        arr_tex = (rc_obj.get("arrays") or {}).get("textures") if isinstance(rc_obj.get("arrays"), dict) else None
+                        if isinstance(arr_tex, dict):
+                            for arr_v in arr_tex.values():
+                                if isinstance(arr_v, list):
+                                    rc_tex_tokens.extend(str(x).lower() for x in arr_v)
+                        if not any(tex_ref_low in tok for tok in rc_tex_tokens):
+                            continue
+                        gexpr = str(rc_obj.get("geometry") or "").strip()
+                        if gexpr.lower().startswith("geometry."):
+                            gkey = gexpr.split(".", 1)[1]
+                            if isinstance(geometries.get(gkey), str):
+                                matched_geo_id = geometries[gkey]
+                                break
+                    if matched_geo_id:
+                        break
+            if not matched_geo_id:
+                if isinstance(geometries.get("default"), str):
+                    matched_geo_id = geometries["default"]
+                else:
+                    for gv in geometries.values():
+                        if isinstance(gv, str):
+                            matched_geo_id = gv
+                            break
         if matched_geo_id:
             break
 
