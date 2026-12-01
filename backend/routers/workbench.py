@@ -27,14 +27,20 @@ from backend.routers.skills import get_enabled_skills
 
 router = APIRouter(prefix="/api/projects/{project_id}/textures/{texture_id}", tags=["workbench"])
 
-_CODE_FENCE_RE = re.compile(r"```[\w-]*\n[\s\S]*?```", re.MULTILINE)
+_CODE_FENCE_RE = re.compile(r"```[\w-]*[ \t]*\r?\n[\s\S]*?```", re.MULTILINE)
+_UNCLOSED_CODE_FENCE_RE = re.compile(r"```[\w-]*[ \t]*\r?\n[\s\S]*$", re.MULTILINE)
 
 
 def _extract_prose_reply(raw_reply: str) -> str:
-    """Return natural-language explanation outside fenced code blocks."""
-    prose = _CODE_FENCE_RE.sub("", raw_reply or "").strip()
+    """Return natural-language explanation outside fenced code blocks (closed or truncated)."""
+    prose = _CODE_FENCE_RE.sub("", raw_reply or "")
+    prose = _UNCLOSED_CODE_FENCE_RE.sub("", prose).strip()
     prose = re.sub(r"\n{3,}", "\n\n", prose)
     return prose
+
+
+def _is_truncated(finish_reason: str) -> bool:
+    return (finish_reason or "").strip().lower() in ("length", "max_tokens")
 
 
 class GenerateBody(BaseModel):
@@ -230,6 +236,7 @@ async def generate_localization(project_id: str, texture_id: str, body: Generate
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"调用大模型失败: {exc}") from exc
 
+    last_finish_reason = llm_res.finish_reason
     thinking_parts = [llm_res.thinking] if llm_res.thinking else []
     reply_prose = _extract_prose_reply(llm_res.text)
     script_code = extract_python_code(llm_res.text)
@@ -250,6 +257,7 @@ async def generate_localization(project_id: str, texture_id: str, body: Generate
         fix_prompt, _ = build_error_fix_request(script_code, run_res.stderr)
         try:
             fix_res = await call_vision_llm_detailed(profile, system_prompt, fix_prompt, images)
+            last_finish_reason = fix_res.finish_reason or last_finish_reason
             if fix_res.thinking:
                 thinking_parts.append(f"[自动纠错重试思考]\n{fix_res.thinking}")
             elif first_err:
@@ -265,6 +273,12 @@ async def generate_localization(project_id: str, texture_id: str, body: Generate
     combined_thinking = "\n\n".join(p for p in thinking_parts if p).strip()
 
     if not run_res.ok:
+        detail_msg = (
+            f"模型输出达到 max_tokens ({profile.max_tokens}) 上限被截断，导致 Python 脚本不完整。"
+            f"请在右上角「API 设置」中将 max_tokens 调大（建议 16384 或 32768）后重试。"
+            if _is_truncated(last_finish_reason)
+            else "AI 生成的脚本执行失败，您可以在脚本编辑器中查看报错并手动修改运行。"
+        )
         return {
             "ok": False,
             "script_code": script_code,
@@ -273,7 +287,7 @@ async def generate_localization(project_id: str, texture_id: str, body: Generate
             "thinking": combined_thinking,
             "reply_text": reply_prose,
             "retried": retried,
-            "detail": "AI 生成的脚本执行失败，您可以在脚本编辑器中查看报错并手动修改运行。",
+            "detail": detail_msg,
         }
 
     version = _save_version_snapshot(
@@ -341,6 +355,7 @@ async def refine_localization(project_id: str, texture_id: str, body: RefineBody
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"调用大模型失败: {exc}") from exc
 
+    last_finish_reason = llm_res.finish_reason
     thinking_parts = [llm_res.thinking] if llm_res.thinking else []
     reply_prose = _extract_prose_reply(llm_res.text)
     script_code = extract_python_code(llm_res.text)
@@ -360,6 +375,7 @@ async def refine_localization(project_id: str, texture_id: str, body: RefineBody
         fix_prompt, _ = build_error_fix_request(script_code, run_res.stderr)
         try:
             fix_res = await call_vision_llm_detailed(profile, system_prompt, fix_prompt, [])
+            last_finish_reason = fix_res.finish_reason or last_finish_reason
             if fix_res.thinking:
                 thinking_parts.append(f"[自动纠错重试思考]\n{fix_res.thinking}")
             elif first_err:
@@ -375,6 +391,12 @@ async def refine_localization(project_id: str, texture_id: str, body: RefineBody
     combined_thinking = "\n\n".join(p for p in thinking_parts if p).strip()
 
     if not run_res.ok:
+        detail_msg = (
+            f"模型输出达到 max_tokens ({profile.max_tokens}) 上限被截断，导致返修脚本不完整。"
+            f"请在右上角「API 设置」中将 max_tokens 调大（建议 16384 或 32768）后重试。"
+            if _is_truncated(last_finish_reason)
+            else "返修脚本执行失败，请在脚本编辑器中检查错误。"
+        )
         return {
             "ok": False,
             "script_code": script_code,
@@ -383,7 +405,7 @@ async def refine_localization(project_id: str, texture_id: str, body: RefineBody
             "thinking": combined_thinking,
             "reply_text": reply_prose,
             "retried": retried,
-            "detail": "返修脚本执行失败，请在脚本编辑器中检查错误。",
+            "detail": detail_msg,
         }
 
     summary = f"批注返修（{len(ann_dicts)} 处标注）"

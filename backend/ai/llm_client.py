@@ -46,6 +46,7 @@ class LlmProfile:
 class LlmResponse:
     text: str
     thinking: str = ""
+    finish_reason: str = ""
 
 
 async def call_vision_llm_detailed(
@@ -161,7 +162,7 @@ async def _call_openai(
             f"模型 {profile.model} 返回了空内容（finish_reason={finish_reason}）。"
             f"请确认该模型支持视觉多模态输入（image_url），或尝试切换为 Gemini / GPT-4o / Claude / Qwen-VL 等视觉模型。"
         )
-    return LlmResponse(text=text_out, thinking=thinking)
+    return LlmResponse(text=text_out, thinking=thinking, finish_reason=str(finish_reason))
 
 
 async def _call_gemini(
@@ -210,7 +211,9 @@ async def _call_gemini(
     candidates = data.get("candidates") or []
     if not candidates:
         raise RuntimeError(f"Gemini 返回空 candidates: {str(data)[:500]}")
-    out_parts = candidates[0].get("content", {}).get("parts") or []
+    cand0 = candidates[0]
+    finish_reason = str(cand0.get("finishReason") or "")
+    out_parts = cand0.get("content", {}).get("parts") or []
     thought_parts: list[str] = []
     text_parts: list[str] = []
     for p in out_parts:
@@ -223,7 +226,7 @@ async def _call_gemini(
     raw_text = "\n".join(text_parts).strip()
     clean_text, inline_think = _split_think_tags(raw_text)
     thinking = "\n\n".join(t for t in ("\n".join(thought_parts).strip(), inline_think) if t)
-    return LlmResponse(text=clean_text, thinking=thinking)
+    return LlmResponse(text=clean_text, thinking=thinking, finish_reason=finish_reason)
 
 
 async def test_llm_connection(profile: LlmProfile) -> dict[str, Any]:

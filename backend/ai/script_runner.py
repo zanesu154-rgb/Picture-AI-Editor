@@ -12,7 +12,8 @@ from typing import Any
 from backend.config import FONTS_DIR, ROOT_DIR
 from backend.pixel_toolkit.auditor import audit_custom_uv_slices, make_diff_image
 
-_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n([\s\S]*?)```", re.IGNORECASE)
+_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?[ \t]*\r?\n([\s\S]*?)```", re.IGNORECASE)
+_UNCLOSED_FENCE_RE = re.compile(r"```(?:python|py)?[ \t]*\r?\n([\s\S]*)$", re.IGNORECASE)
 
 
 @dataclass
@@ -27,12 +28,19 @@ class ScriptRunResult:
 
 
 def extract_python_code(llm_response: str) -> str:
-    """Extract the largest python fenced code block from an LLM response."""
-    matches = _CODE_BLOCK_RE.findall(llm_response or "")
+    """Extract the largest python fenced code block from an LLM response (including unclosed fences)."""
+    raw = llm_response or ""
+    matches = _CODE_BLOCK_RE.findall(raw)
     if matches:
         # Pick the longest block in case there are small snippet examples
         return max(matches, key=len).strip() + "\n"
-    return (llm_response or "").strip() + "\n"
+    unclosed = _UNCLOSED_FENCE_RE.search(raw)
+    if unclosed:
+        body = re.sub(r"\r?\n?`{1,3}\s*$", "", unclosed.group(1))
+        return body.strip() + "\n"
+    cleaned = re.sub(r"^\s*```(?:python|py)?\s*\r?\n?", "", raw, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\r?\n?\s*```\s*$", "", cleaned)
+    return cleaned.strip() + "\n"
 
 
 def execute_localization_script(

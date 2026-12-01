@@ -7,8 +7,7 @@
     "role": "tiny_label",
     "description": "8px 极小像素字体，适合超紧凑数值标签与微型按钮",
     "download_urls": [
-      "https://github.com/TakWolf/fusion-pixel-font/releases/latest/download/fusion-pixel-font-8px-proportional-ttf-v2025.08.16.zip",
-      "https://cdn.jsdelivr.net/gh/TakWolf/fusion-pixel-font@master/build/fusion-pixel-8px-proportional-zh_hans.ttf"
+      "https://github.com/TakWolf/fusion-pixel-font/releases/download/2026.11.10/fusion-pixel-font-8px-proportional-ttf-v2026.11.10.zip"
     ],
     "archive_match": "8px-proportional-zh_hans"
   },
@@ -20,7 +19,7 @@
     "role": "body",
     "description": "10px 比例像素字体，MCBE 图鉴正文与属性标签主力字体（lh=11）",
     "download_urls": [
-      "https://github.com/TakWolf/fusion-pixel-font/releases/latest/download/fusion-pixel-font-10px-proportional-ttf-v2025.08.16.zip"
+      "https://github.com/TakWolf/fusion-pixel-font/releases/download/2026.11.10/fusion-pixel-font-10px-proportional-ttf-v2026.11.10.zip"
     ],
     "archive_match": "10px-proportional-zh_hans"
   },
@@ -32,7 +31,7 @@
     "role": "title",
     "description": "12px 等宽像素字体，MCBE 图鉴标题与大纲标题主力字体（支持 2x/3x 整数缩放）",
     "download_urls": [
-      "https://github.com/TakWolf/fusion-pixel-font/releases/latest/download/fusion-pixel-font-12px-monospaced-ttf-v2025.08.16.zip"
+      "https://github.com/TakWolf/fusion-pixel-font/releases/download/2026.11.10/fusion-pixel-font-12px-monospaced-ttf-v2026.11.10.zip"
     ],
     "archive_match": "12px-monospaced-zh_hans"
   },
