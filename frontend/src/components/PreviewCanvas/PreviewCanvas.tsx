@@ -24,6 +24,7 @@ import {
   SquareDashed,
   Sun,
   Trash2,
+  Type,
   Undo2,
   X,
   ZoomIn,
@@ -44,7 +45,7 @@ import { BedrockModel3D } from '../Model3D/BedrockModel3D';
 
 type ViewMode = 'side_by_side' | 'diff_overlay' | 'uv_cards' | 'model_3d';
 type CanvasTool = 'pan' | 'annotate' | 'brush';
-type BrushSubTool = 'pencil' | 'eraser' | 'eyedropper' | 'bucket' | 'select';
+type BrushSubTool = 'pencil' | 'eraser' | 'eyedropper' | 'bucket' | 'select' | 'text';
 
 interface PixelRect {
   x: number;
@@ -511,6 +512,26 @@ export function PreviewCanvas({
   const floatingPasteRef = useRef<FloatingPaste | null>(null);
   floatingPasteRef.current = floatingPaste;
   const pasteDragOffsetRef = useRef<{ dx: number; dy: number } | null>(null);
+
+  // 1-Bit Pixel Text Tool state
+  const [installedFonts, setInstalledFonts] = useState<string[]>([]);
+  const [textDraft, setTextDraft] = useState('');
+  const [textFont, setTextFont] = useState('');
+  const [textSize, setTextSize] = useState(10);
+  const [textLineHeight, setTextLineHeight] = useState(11);
+  const [textAlign, setTextAlign] = useState<'left' | 'center' | 'right'>('left');
+  const [textShadow, setTextShadow] = useState(false);
+  const [textShadowColor, setTextShadowColor] = useState('#3C1E2F');
+  const [textShadowDir, setTextShadowDir] = useState<'bl' | 'br'>('bl');
+  const [renderingText, setRenderingText] = useState(false);
+
+  useEffect(() => {
+    if (tool !== 'brush') return;
+    api
+      .listFonts()
+      .then((res) => setInstalledFonts(res.installed.map((f) => f.filename)))
+      .catch(() => {});
+  }, [tool]);
 
   // Loaded HTMLImageElements
   const [origImgEl, setOrigImgEl] = useState<HTMLImageElement | null>(null);
@@ -1057,10 +1078,83 @@ export function PreviewCanvas({
   };
 
   const selectSubTool = (next: BrushSubTool) => {
-    if (floatingPasteRef.current && next !== 'select') {
+    if (floatingPasteRef.current && next !== 'select' && next !== 'text') {
       commitFloatingPaste();
     }
     setBrushTool(next);
+  };
+
+  const placeTextOnCanvas = async (targetX?: number, targetY?: number) => {
+    if (!texture) return;
+    if (!textDraft.trim()) {
+      setBrushHint('请先在下方文字输入框中输入要添加的中文');
+      return;
+    }
+    setRenderingText(true);
+    setBrushHint('');
+    try {
+      const blob = await api.renderText1Bit({
+        text: textDraft,
+        font_filename: textFont || undefined,
+        size: textSize,
+        color: brushColor,
+        alpha: brushAlpha,
+        shadow: textShadow,
+        shadow_color: textShadowColor,
+        shadow_alpha: brushAlpha,
+        shadow_dx: textShadowDir === 'bl' ? -1 : 1,
+        shadow_dy: 1,
+        line_height: textLineHeight,
+        align: textAlign,
+      });
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('无法解码渲染的文字图片'));
+          el.src = url;
+        });
+        const tmp = document.createElement('canvas');
+        tmp.width = img.naturalWidth;
+        tmp.height = img.naturalHeight;
+        const tctx = tmp.getContext('2d', { willReadFrequently: true });
+        if (!tctx) return;
+        tctx.drawImage(img, 0, 0);
+        const imgData = tctx.getImageData(0, 0, tmp.width, tmp.height);
+
+        const prev = floatingPasteRef.current;
+        const rawX =
+          targetX !== undefined
+            ? targetX
+            : prev
+              ? prev.x
+              : Math.max(4, Math.floor((texture.width - imgData.width) / 2));
+        const rawY =
+          targetY !== undefined
+            ? targetY
+            : prev
+              ? prev.y
+              : Math.max(4, Math.floor((texture.height - imgData.height) / 2));
+        const clampedX = Math.max(0, Math.min(Math.max(0, texture.width - imgData.width), rawX));
+        const clampedY = Math.max(0, Math.min(Math.max(0, texture.height - imgData.height), rawY));
+
+        setFloatingPaste({
+          x: clampedX,
+          y: clampedY,
+          w: imgData.width,
+          h: imgData.height,
+          imageData: imgData,
+        });
+        setBrushHint('拖动文字调整位置（方向键 1px 微调），改参数可点「更新文字」，回车或点外部落定');
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch (err) {
+      setBrushHint(`文字渲染失败：${(err as Error).message}`);
+    } finally {
+      setRenderingText(false);
+    }
   };
 
   // Pointer Events on editable canvas for reliable cross-browser drawing
@@ -1082,11 +1176,16 @@ export function PreviewCanvas({
         return;
       }
       commitFloatingPaste();
-      if (brushTool === 'select') return;
+      if (brushTool === 'select' || brushTool === 'text') return;
     }
 
     if (brushTool === 'eyedropper') {
       samplePixelColor('edit', pt.x, pt.y);
+      return;
+    }
+
+    if (brushTool === 'text') {
+      void placeTextOnCanvas(pt.x, pt.y);
       return;
     }
 
@@ -1773,6 +1872,15 @@ export function PreviewCanvas({
               >
                 <SquareDashed className="h-3 w-3" /> 选区
               </button>
+              <button
+                onClick={() => selectSubTool('text')}
+                title="1-bit 像素文字工具：用本地像素字体添加清晰中文，可拖动与微调位置"
+                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
+                  brushTool === 'text' ? 'bg-violet-500 font-semibold text-white' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Type className="h-3 w-3" /> 文字
+              </button>
             </div>
 
             {/* Cut / Copy / Paste actions */}
@@ -1925,6 +2033,125 @@ export function PreviewCanvas({
               保存微调为新版本
             </button>
           </div>
+        </div>
+      )}
+
+      {/* 1-Bit Pixel Text Tool Bar */}
+      {tool === 'brush' && brushTool === 'text' && viewMode !== 'uv_cards' && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-violet-500/35 bg-violet-950/25 px-4 py-1.5 text-xs">
+          <div className="flex min-w-[220px] flex-1 items-center gap-1.5">
+            <Type className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+            <textarea
+              rows={1}
+              value={textDraft}
+              onChange={(e) => setTextDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void placeTextOnCanvas();
+                }
+              }}
+              placeholder="输入中文（Shift+Enter 换行，Enter 生成并放到画布；或直接点画布目标位置）"
+              className="min-w-[200px] flex-1 resize-none rounded border border-violet-500/40 bg-[#0d1017] px-2 py-1 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-violet-400"
+            />
+          </div>
+
+          <select
+            value={textFont}
+            onChange={(e) => setTextFont(e.target.value)}
+            title="选择本地安装的 1-bit 像素字体"
+            className="max-w-[160px] rounded border border-slate-700 bg-[#0d1017] px-2 py-1 text-[11px] text-slate-200 outline-none"
+          >
+            <option value="">自动匹配字体</option>
+            {installedFonts.map((fn) => (
+              <option key={fn} value={fn}>
+                {fn}
+              </option>
+            ))}
+          </select>
+
+          <div className="flex items-center gap-1 text-[11px] text-slate-300">
+            <span className="text-slate-400">字号:</span>
+            <select
+              value={textSize}
+              onChange={(e) => {
+                const sz = parseInt(e.target.value, 10) || 10;
+                setTextSize(sz);
+                setTextLineHeight(sz + 1);
+              }}
+              className="rounded border border-slate-700 bg-[#0d1017] px-1.5 py-0.5 font-mono text-[11px] text-amber-300 outline-none"
+            >
+              {[8, 10, 12, 14, 16, 20, 24, 32].map((sz) => (
+                <option key={sz} value={sz}>
+                  {sz}px
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex items-center gap-1 text-[11px] text-slate-300">
+            <span className="text-slate-400">行距:</span>
+            <input
+              type="number"
+              min={6}
+              max={64}
+              value={textLineHeight}
+              onChange={(e) => setTextLineHeight(Math.max(6, parseInt(e.target.value, 10) || textSize + 1))}
+              className="w-12 rounded border border-slate-700 bg-[#0d1017] px-1.5 py-0.5 font-mono text-[11px] text-slate-200 outline-none"
+            />
+          </div>
+
+          <div className="flex items-center gap-0.5 rounded bg-[#0d1017] p-0.5 text-[10px]">
+            {(['left', 'center', 'right'] as const).map((al) => (
+              <button
+                key={al}
+                onClick={() => setTextAlign(al)}
+                className={`rounded px-1.5 py-0.5 ${
+                  textAlign === al ? 'bg-violet-500 font-semibold text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {al === 'left' ? '左' : al === 'center' ? '中' : '右'}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5 rounded bg-[#0d1017] px-2 py-0.5 text-[11px] text-slate-300">
+            <label className="flex cursor-pointer items-center gap-1">
+              <input
+                type="checkbox"
+                checked={textShadow}
+                onChange={(e) => setTextShadow(e.target.checked)}
+                className="accent-violet-400"
+              />
+              阴影
+            </label>
+            {textShadow && (
+              <>
+                <input
+                  type="color"
+                  value={textShadowColor}
+                  onChange={(e) => setTextShadowColor(e.target.value.toUpperCase())}
+                  className="h-4 w-5 cursor-pointer rounded border border-slate-600 bg-transparent"
+                />
+                <button
+                  onClick={() => setTextShadowDir((d) => (d === 'bl' ? 'br' : 'bl'))}
+                  title="切换阴影偏移方向：左下 (-1,+1) / 右下 (+1,+1)"
+                  className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-200 hover:bg-slate-700"
+                >
+                  {textShadowDir === 'bl' ? '左下' : '右下'}
+                </button>
+              </>
+            )}
+          </div>
+
+          <button
+            onClick={() => void placeTextOnCanvas()}
+            disabled={renderingText || !textDraft.trim()}
+            className="flex items-center gap-1 rounded-md bg-violet-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-violet-400 disabled:opacity-40"
+          >
+            {renderingText ? <Loader2 className="h-3 w-3 animate-spin" /> : <Type className="h-3 w-3" />}
+            {floatingPaste ? '更新文字' : '放到画布'}
+          </button>
         </div>
       )}
 

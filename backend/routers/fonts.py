@@ -183,3 +183,110 @@ def preview_font_1bit(
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return Response(content=buf.getvalue(), media_type="image/png")
+
+
+def _parse_hex_rgb(hex_color: str) -> tuple[int, int, int]:
+    clean = (hex_color or "#FFFFFF").strip().lstrip("#")
+    if len(clean) == 3:
+        clean = "".join(c * 2 for c in clean)
+    try:
+        r = int(clean[0:2], 16)
+        g = int(clean[2:4], 16)
+        b = int(clean[4:6], 16)
+        return (r, g, b)
+    except Exception:
+        return (255, 255, 255)
+
+
+def _resolve_font_file(font_filename: str, size: int) -> Path:
+    installed = _installed_font_files()
+    if font_filename:
+        cand = FONTS_DIR / Path(font_filename).name
+        if cand.exists():
+            return cand
+    if not installed:
+        raise HTTPException(
+            status_code=400,
+            detail="尚未安装像素字体，请先点击右上角「像素字体」一键下载 Fusion Pixel / Unifont。",
+        )
+    # Match closest preset by size
+    tag = "8px" if size <= 8 else "10px" if size <= 11 else "12px"
+    for p in installed:
+        if tag in p.name.lower():
+            return p
+    return installed[0]
+
+
+@router.post("/render-text")
+def render_text_1bit(body: dict[str, Any]):
+    """Render multi-line 1-bit pixel text to a tightly-cropped transparent PNG with exact RGBA alpha."""
+    import numpy as np
+
+    text = str(body.get("text") or "")
+    lines = text.splitlines()
+    if not any(line.strip() for line in lines):
+        raise HTTPException(status_code=400, detail="请输入要添加的文字内容")
+
+    size = max(6, min(64, int(body.get("size") or 10)))
+    font_filename = str(body.get("font_filename") or "")
+    color_rgb = _parse_hex_rgb(str(body.get("color") or "#FFFFFF"))
+    alpha = max(1, min(255, int(body.get("alpha") if body.get("alpha") is not None else 255)))
+    shadow = bool(body.get("shadow", False))
+    shadow_rgb = _parse_hex_rgb(str(body.get("shadow_color") or "#000000"))
+    shadow_alpha = max(
+        1, min(255, int(body.get("shadow_alpha") if body.get("shadow_alpha") is not None else alpha))
+    )
+    shadow_dx = max(-4, min(4, int(body.get("shadow_dx") if body.get("shadow_dx") is not None else -1)))
+    shadow_dy = max(-4, min(4, int(body.get("shadow_dy") if body.get("shadow_dy") is not None else 1)))
+    line_height = max(size, min(96, int(body.get("line_height") or (size + 1))))
+    align = str(body.get("align") or "left").lower()
+    if align not in ("left", "center", "right"):
+        align = "left"
+
+    font_path = _resolve_font_file(font_filename, size)
+    font = ImageFont.truetype(str(font_path), size)
+
+    line_widths = [int(round(font.getlength(ln))) for ln in lines]
+    max_w = max(line_widths, default=size)
+    pad = 16
+    cw = max(32, max_w + pad * 2 + abs(shadow_dx) * 2)
+    ch = max(32, line_height * len(lines) + size + pad * 2 + abs(shadow_dy) * 2)
+
+    fg_mask = Image.new("L", (cw, ch), 0)
+    fg_draw = ImageDraw.Draw(fg_mask)
+    fg_draw.fontmode = "1"
+
+    sh_mask = Image.new("L", (cw, ch), 0) if shadow else None
+    sh_draw = ImageDraw.Draw(sh_mask) if sh_mask is not None else None
+    if sh_draw is not None:
+        sh_draw.fontmode = "1"
+
+    for i, ln in enumerate(lines):
+        if not ln:
+            continue
+        lw = line_widths[i]
+        if align == "center":
+            lx = pad + (max_w - lw) // 2
+        elif align == "right":
+            lx = pad + (max_w - lw)
+        else:
+            lx = pad
+        ly = pad + i * line_height
+        if sh_draw is not None:
+            sh_draw.text((lx + shadow_dx, ly + shadow_dy), ln, font=font, fill=255)
+        fg_draw.text((lx, ly), ln, font=font, fill=255)
+
+    fg_arr = np.asarray(fg_mask, dtype=np.uint8) > 0
+    out = np.zeros((ch, cw, 4), dtype=np.uint8)
+    if sh_mask is not None:
+        sh_arr = np.asarray(sh_mask, dtype=np.uint8) > 0
+        out[sh_arr] = (shadow_rgb[0], shadow_rgb[1], shadow_rgb[2], shadow_alpha)
+    out[fg_arr] = (color_rgb[0], color_rgb[1], color_rgb[2], alpha)
+
+    ys, xs = np.where(out[..., 3] > 0)
+    if len(xs) == 0:
+        raise HTTPException(status_code=400, detail="当前字体未能渲染出可见像素，请检查字符或切换字体")
+    cropped = out[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+    buf = io.BytesIO()
+    Image.fromarray(cropped, "RGBA").save(buf, format="PNG")
+    return Response(content=buf.getvalue(), media_type="image/png")

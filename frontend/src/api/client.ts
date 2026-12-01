@@ -375,6 +375,37 @@ export const api = {
   downloadAllFonts: () => req('/api/fonts/presets/download-all', { method: 'POST' }),
   fontPreviewUrl: (filename: string, size: number) =>
     `/api/fonts/preview?filename=${encodeURIComponent(filename)}&size=${size}`,
+  renderText1Bit: async (body: {
+    text: string;
+    font_filename?: string;
+    size: number;
+    color: string;
+    alpha: number;
+    shadow?: boolean;
+    shadow_color?: string;
+    shadow_alpha?: number;
+    shadow_dx?: number;
+    shadow_dy?: number;
+    line_height?: number;
+    align?: 'left' | 'center' | 'right';
+  }): Promise<Blob> => {
+    const resp = await fetch('/api/fonts/render-text', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const j = await resp.json();
+        msg = j.detail || msg;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return resp.blob();
+  },
 
   // Projects
   listProjects: () => req<ProjectSummary[]>('/api/projects'),

@@ -442,6 +442,18 @@ export function WorkbenchPanel({
                         >
                           保留标题仅译正文
                         </button>
+                        <button
+                          onClick={() =>
+                            handleSend(
+                              '只擦除图中所有英文像素文字并用原背景底纹自然修补，不要绘制任何中文，100% 保护所有图标、边框、艺术字标题和插画。',
+                              'generate'
+                            )
+                          }
+                          disabled={busy || profiles.length === 0}
+                          className="rounded-md border border-cyan-500/40 bg-cyan-500/12 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-40"
+                        >
+                          仅擦除英文（手动加中文）
+                        </button>
                       </>
                     ) : (
                       <>
