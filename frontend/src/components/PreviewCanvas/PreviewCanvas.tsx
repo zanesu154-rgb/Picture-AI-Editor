@@ -455,6 +455,7 @@ export function PreviewCanvas({
   const [isPanning, setIsPanning] = useState(false);
   const panStartRef = useRef<{ mx: number; my: number; px: number; py: number } | null>(null);
   const spaceDownRef = useRef(false);
+  const [panModDown, setPanModDown] = useState(false);
 
   // Side-by-side temporary overlap alignment toggle
   const [overlapAlign, setOverlapAlign] = useState(false);
@@ -859,7 +860,13 @@ export function PreviewCanvas({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (e.code === 'Space') spaceDownRef.current = true;
+      if (e.code === 'Space') {
+        spaceDownRef.current = true;
+        setPanModDown(true);
+      }
+      if (e.key === 'Control' || e.key === 'Meta') {
+        setPanModDown(true);
+      }
       if (tool !== 'brush') return;
 
       const key = e.key.toLowerCase();
@@ -918,13 +925,25 @@ export function PreviewCanvas({
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space') spaceDownRef.current = false;
+      if (e.code === 'Space') {
+        spaceDownRef.current = false;
+        setPanModDown(e.ctrlKey || e.metaKey);
+      }
+      if (e.key === 'Control' || e.key === 'Meta') {
+        setPanModDown(spaceDownRef.current);
+      }
+    };
+    const onBlur = () => {
+      spaceDownRef.current = false;
+      setPanModDown(false);
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
     };
   }, [
     tool,
@@ -1046,7 +1065,7 @@ export function PreviewCanvas({
 
   // Pointer Events on editable canvas for reliable cross-browser drawing
   const handleBrushPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button === 1 || spaceDownRef.current) return;
+    if (e.button === 1 || spaceDownRef.current || e.ctrlKey || e.metaKey) return;
     if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
@@ -1192,7 +1211,7 @@ export function PreviewCanvas({
 
   const handleViewportMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (viewMode === 'uv_cards') return;
-    const shouldPan = e.button === 1 || spaceDownRef.current || tool === 'pan';
+    const shouldPan = e.button === 1 || spaceDownRef.current || e.ctrlKey || e.metaKey || tool === 'pan';
     if (!shouldPan) return;
     e.preventDefault();
     setIsPanning(true);
@@ -1214,7 +1233,7 @@ export function PreviewCanvas({
 
   // Annotation / read-only surface handlers
   const handleSurfaceMouseDown = (e: React.MouseEvent<HTMLDivElement>, surfaceKind: 'orig' | 'loc') => {
-    if (e.button === 1 || spaceDownRef.current) return;
+    if (e.button === 1 || spaceDownRef.current || e.ctrlKey || e.metaKey) return;
     if (tool === 'brush' && surfaceKind === 'orig') {
       e.stopPropagation();
       const pt = getPixelCoords(e);
@@ -1303,19 +1322,20 @@ export function PreviewCanvas({
   ) => {
     const scaledW = Math.round(texture.width * zoom);
     const scaledH = Math.round(texture.height * zoom);
-    const cursorClass =
-      tool === 'annotate'
-        ? 'cursor-crosshair'
-        : tool === 'brush'
-          ? brushTool === 'eyedropper'
-            ? 'cursor-copy'
-            : brushTool === 'select'
-              ? 'cursor-crosshair'
-              : options?.isEditableCanvas
+    const cursorClass = isPanning
+      ? 'cursor-grabbing'
+      : panModDown
+        ? 'cursor-grab'
+        : tool === 'annotate'
+          ? 'cursor-crosshair'
+          : tool === 'brush'
+            ? brushTool === 'eyedropper'
+              ? 'cursor-copy'
+              : brushTool === 'select'
                 ? 'cursor-crosshair'
-                : 'cursor-not-allowed'
-          : isPanning
-            ? 'cursor-grabbing'
+                : options?.isEditableCanvas
+                  ? 'cursor-crosshair'
+                  : 'cursor-not-allowed'
             : 'cursor-grab';
 
     const surfaceImgEl = surfaceKind === 'orig' ? origImgEl : locImgEl || origImgEl;
@@ -2058,7 +2078,7 @@ export function PreviewCanvas({
           onMouseUp={handleViewportMouseUp}
           onMouseLeave={handleViewportMouseUp}
           className={`relative flex-1 overflow-hidden ${
-            isPanning ? 'cursor-grabbing' : tool === 'pan' ? 'cursor-grab' : ''
+            isPanning ? 'cursor-grabbing' : panModDown || tool === 'pan' ? 'cursor-grab' : ''
           }`}
         >
           <div
@@ -2128,7 +2148,7 @@ export function PreviewCanvas({
       <div className="flex items-center justify-between border-t border-slate-800 bg-[#12151f] px-4 py-1.5 font-mono text-[11px] text-slate-400">
         <span className="truncate">{texture.pack_rel_path}</span>
         <div className="flex items-center gap-4">
-          <span className="hidden text-slate-500 sm:inline">滚轮以鼠标为中心缩放 · 空格/中键拖动</span>
+          <span className="hidden text-slate-500 sm:inline">滚轮以鼠标为中心缩放 · Ctrl+左键 / 空格 / 中键拖动</span>
           <span>尺寸: {texture.width}×{texture.height}</span>
           <span>坐标: {cursorPx ? `(${cursorPx.x}, ${cursorPx.y})` : '—'}</span>
         </div>
