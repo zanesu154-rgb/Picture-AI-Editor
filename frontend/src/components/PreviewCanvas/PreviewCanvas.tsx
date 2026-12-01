@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
+  Check,
+  ClipboardPaste,
   Columns2,
+  Copy,
   Crosshair,
   Eraser,
   Grid2x2,
@@ -11,22 +14,52 @@ import {
   Layers2,
   Loader2,
   Monitor,
+  PaintBucket,
   Paintbrush,
   Pipette,
   Redo2,
   RotateCcw,
   Save,
+  Scissors,
+  SquareDashed,
+  Sun,
   Trash2,
   Undo2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { AnnotationBox, api, BedrockGeo3D, TextureItem, TextureVersion, UvSlice } from '../../api/client';
+import {
+  analyzeAutoExposure,
+  applyExposureToImageData,
+  applyExposureToSingleRgba,
+  AutoExposureInfo,
+  commitFloatingPasteToImageData,
+  floodFillImageData,
+  renderSourceWithExposure,
+  stampExactRgba,
+} from '../../utils/pixelExposure';
 import { BedrockModel3D } from '../Model3D/BedrockModel3D';
 
 type ViewMode = 'side_by_side' | 'diff_overlay' | 'uv_cards' | 'model_3d';
 type CanvasTool = 'pan' | 'annotate' | 'brush';
-type BrushSubTool = 'pencil' | 'eraser' | 'eyedropper';
+type BrushSubTool = 'pencil' | 'eraser' | 'eyedropper' | 'bucket' | 'select';
+
+interface PixelRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface FloatingPaste {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  imageData: ImageData;
+}
 
 interface Props {
   projectId: string;
@@ -257,6 +290,58 @@ function InGameGeoStage({
   );
 }
 
+/**
+ * Non-destructive exposure-adjusted image renderer for non-in-game previews.
+ * Falls back to a plain <img> when gain === 1 for zero overhead.
+ */
+function ExposureCanvasImage({
+  imgEl,
+  fallbackSrc,
+  alt,
+  width,
+  height,
+  exposureGain,
+  className,
+  style,
+}: {
+  imgEl: HTMLImageElement | null;
+  fallbackSrc: string;
+  alt: string;
+  width: number;
+  height: number;
+  exposureGain: number;
+  className?: string;
+  style?: React.CSSProperties;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const needsBoost = Math.abs(exposureGain - 1) >= 0.01 && Boolean(imgEl);
+
+  useEffect(() => {
+    if (!needsBoost || !canvasRef.current || !imgEl) return;
+    renderSourceWithExposure(canvasRef.current, imgEl, exposureGain);
+  }, [needsBoost, imgEl, exposureGain]);
+
+  if (!needsBoost) {
+    return (
+      <img
+        src={fallbackSrc}
+        alt={alt}
+        draggable={false}
+        style={{ width, height, ...style }}
+        className={className}
+      />
+    );
+  }
+
+  return (
+    <canvas
+      ref={canvasRef}
+      style={{ width, height, ...style }}
+      className={className}
+    />
+  );
+}
+
 function UvSliceCard({
   origImg,
   locImg,
@@ -264,6 +349,7 @@ function UvSliceCard({
   backdropColor,
   slice,
   index,
+  exposureGain,
 }: {
   origImg: HTMLImageElement | null;
   locImg: HTMLImageElement | null;
@@ -271,6 +357,7 @@ function UvSliceCard({
   backdropColor: string | null;
   slice: UvSlice;
   index: number;
+  exposureGain: number;
 }) {
   const origCanvasRef = useRef<HTMLCanvasElement>(null);
   const locCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -278,25 +365,42 @@ function UvSliceCard({
   useEffect(() => {
     const drawSlice = (canvas: HTMLCanvasElement | null, img: HTMLImageElement | null) => {
       if (!canvas || !img) return;
-      canvas.width = Math.max(1, slice.w);
-      canvas.height = Math.max(1, slice.h);
-      const ctx = canvas.getContext('2d');
+      const sw = Math.max(1, slice.w);
+      const sh = Math.max(1, slice.h);
+      canvas.width = sw;
+      canvas.height = sh;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
       ctx.imageSmoothingEnabled = false;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.clearRect(0, 0, sw, sh);
 
       if (backdropColor) {
         ctx.fillStyle = backdropColor;
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillRect(0, 0, sw, sh);
       } else if (backdropImg) {
         ctx.fillStyle = '#331546';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillRect(0, 0, sw, sh);
       }
-      ctx.drawImage(img, slice.x, slice.y, slice.w, slice.h, 0, 0, slice.w, slice.h);
+
+      if (Math.abs(exposureGain - 1) >= 0.01) {
+        const tmp = document.createElement('canvas');
+        tmp.width = sw;
+        tmp.height = sh;
+        const tctx = tmp.getContext('2d', { willReadFrequently: true });
+        if (tctx) {
+          tctx.imageSmoothingEnabled = false;
+          tctx.drawImage(img, slice.x, slice.y, slice.w, slice.h, 0, 0, sw, sh);
+          const raw = tctx.getImageData(0, 0, sw, sh);
+          tctx.putImageData(applyExposureToImageData(raw, exposureGain), 0, 0);
+          ctx.drawImage(tmp, 0, 0);
+          return;
+        }
+      }
+      ctx.drawImage(img, slice.x, slice.y, slice.w, slice.h, 0, 0, sw, sh);
     };
     drawSlice(origCanvasRef.current, origImg);
     drawSlice(locCanvasRef.current, locImg);
-  }, [origImg, locImg, backdropImg, backdropColor, slice]);
+  }, [origImg, locImg, backdropImg, backdropColor, slice, exposureGain]);
 
   return (
     <div className="rounded-lg border border-slate-800 bg-[#151822] p-2.5">
@@ -369,20 +473,43 @@ export function PreviewCanvas({
   const [pendingBox, setPendingBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [pendingComment, setPendingComment] = useState('');
 
+  // Non-in-game Auto-Exposure / Alpha Boost state (display-only, never baked into saved PNG)
+  const [autoExposureInfo, setAutoExposureInfo] = useState<AutoExposureInfo>({
+    autoGain: 1,
+    isLowAlpha: false,
+    medianAlpha: 255,
+  });
+  const [exposureMode, setExposureMode] = useState<'auto' | 'manual'>('auto');
+  const [manualExposure, setManualExposure] = useState<number>(1);
+  const effectiveExposure = exposureMode === 'auto' ? autoExposureInfo.autoGain : manualExposure;
+
   // Pixel Brush Mode state
   const [brushTool, setBrushTool] = useState<BrushSubTool>('pencil');
   const [brushColor, setBrushColor] = useState('#FFEB9F');
+  const [brushAlpha, setBrushAlpha] = useState(255);
   const [brushSize, setBrushSize] = useState(1);
   const [brushSoloCanvas, setBrushSoloCanvas] = useState(false);
   const [brushHint, setBrushHint] = useState('');
   const [brushDirty, setBrushDirty] = useState(false);
   const [savingBrush, setSavingBrush] = useState(false);
+  const rawCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const editCanvasRef = useRef<HTMLCanvasElement>(null);
   const isDrawingRef = useRef(false);
   const lastDrawPtRef = useRef<{ x: number; y: number } | null>(null);
   const undoStackRef = useRef<ImageData[]>([]);
   const redoStackRef = useRef<ImageData[]>([]);
   const [historyMeta, setHistoryMeta] = useState({ undo: 0, redo: 0 });
+
+  // Selection, Clipboard & Floating Paste state
+  const [selection, setSelection] = useState<PixelRect | null>(null);
+  const [selectionSource, setSelectionSource] = useState<'edit' | 'orig'>('edit');
+  const selectDragStartRef = useRef<{ x: number; y: number; source: 'edit' | 'orig' } | null>(null);
+  const clipboardRef = useRef<ImageData | null>(null);
+  const [hasClipboard, setHasClipboard] = useState(false);
+  const [floatingPaste, setFloatingPaste] = useState<FloatingPaste | null>(null);
+  const floatingPasteRef = useRef<FloatingPaste | null>(null);
+  floatingPasteRef.current = floatingPaste;
+  const pasteDragOffsetRef = useRef<{ dx: number; dy: number } | null>(null);
 
   // Loaded HTMLImageElements
   const [origImgEl, setOrigImgEl] = useState<HTMLImageElement | null>(null);
@@ -436,13 +563,16 @@ export function PreviewCanvas({
     [allTextures, resolvedBackdrop.texId]
   );
 
-  // Reset pan/brush when switching texture
+  // Reset pan/brush/exposure when switching texture
   useEffect(() => {
     setPan({ x: 24, y: 24 });
     setBrushDirty(false);
     setBrushHint('');
     setOverlapAlign(false);
     setBackdropChoice('auto');
+    setExposureMode('auto');
+    setSelection(null);
+    setFloatingPaste(null);
     undoStackRef.current = [];
     redoStackRef.current = [];
     setHistoryMeta({ undo: 0, redo: 0 });
@@ -466,6 +596,18 @@ export function PreviewCanvas({
       cancelled = true;
     };
   }, [origUrl]);
+
+  // Analyze original texture to auto-adjust non-in-game exposure for low-alpha sheets
+  useEffect(() => {
+    if (!origImgEl) {
+      setAutoExposureInfo({ autoGain: 1, isLowAlpha: false, medianAlpha: 255 });
+      return;
+    }
+    const info = analyzeAutoExposure(origImgEl);
+    setAutoExposureInfo(info);
+    // Also default brushAlpha to the texture's median alpha if it's a low-alpha texture
+    setBrushAlpha(info.isLowAlpha ? info.medianAlpha : 255);
+  }, [origImgEl]);
 
   useEffect(() => {
     if (!locUrl) {
@@ -503,60 +645,276 @@ export function PreviewCanvas({
     };
   }, [projectId, resolvedBackdrop.texId]);
 
-  // Initialize pixel brush canvas whenever entering brush mode or switching source image
+  // Render visible editCanvasRef from offscreen rawCanvasRef (+ floatingPaste) with exposure gain
+  const syncDisplayCanvas = useCallback(
+    (overridePaste?: FloatingPaste | null) => {
+      const raw = rawCanvasRef.current;
+      const display = editCanvasRef.current;
+      if (!raw || !display) return;
+      const rawCtx = raw.getContext('2d', { willReadFrequently: true });
+      const dispCtx = display.getContext('2d', { willReadFrequently: true });
+      if (!rawCtx || !dispCtx) return;
+
+      if (display.width !== raw.width) display.width = raw.width;
+      if (display.height !== raw.height) display.height = raw.height;
+
+      const composed = rawCtx.getImageData(0, 0, raw.width, raw.height);
+      const paste = overridePaste !== undefined ? overridePaste : floatingPasteRef.current;
+      if (paste) {
+        commitFloatingPasteToImageData(composed, paste.imageData, paste.x, paste.y);
+      }
+      dispCtx.putImageData(applyExposureToImageData(composed, effectiveExposure), 0, 0);
+    },
+    [effectiveExposure]
+  );
+
+  // Initialize offscreen rawCanvas whenever entering brush mode or switching source image
   useEffect(() => {
     if (tool !== 'brush' || !texture) return;
-    const canvas = editCanvasRef.current;
     const srcImg = locImgEl || origImgEl;
-    if (!canvas || !srcImg) return;
-    canvas.width = texture.width;
-    canvas.height = texture.height;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!srcImg) return;
+    if (!rawCanvasRef.current) {
+      rawCanvasRef.current = document.createElement('canvas');
+    }
+    const raw = rawCanvasRef.current;
+    raw.width = texture.width;
+    raw.height = texture.height;
+    const ctx = raw.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
     ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.clearRect(0, 0, raw.width, raw.height);
     ctx.drawImage(srcImg, 0, 0);
     undoStackRef.current = [];
     redoStackRef.current = [];
     setHistoryMeta({ undo: 0, redo: 0 });
     setBrushDirty(false);
-  }, [tool, texture?.id, locImgEl, origImgEl, brushSoloCanvas]);
+    setSelection(null);
+    setFloatingPaste(null);
+    syncDisplayCanvas(null);
+  }, [tool, texture?.id, locImgEl, origImgEl]);
+
+  // Re-sync visible canvas whenever exposure, floatingPaste, or solo layout changes
+  useEffect(() => {
+    if (tool !== 'brush') return;
+    syncDisplayCanvas();
+  }, [tool, effectiveExposure, floatingPaste, brushSoloCanvas, syncDisplayCanvas]);
+
+  const pushUndoSnapshot = useCallback(() => {
+    const raw = rawCanvasRef.current;
+    const ctx = raw?.getContext('2d', { willReadFrequently: true });
+    if (!raw || !ctx) return;
+    undoStackRef.current.push(ctx.getImageData(0, 0, raw.width, raw.height));
+    if (undoStackRef.current.length > 40) undoStackRef.current.shift();
+    redoStackRef.current = [];
+    setHistoryMeta({ undo: undoStackRef.current.length, redo: 0 });
+  }, []);
+
+  const commitFloatingPaste = useCallback(() => {
+    const paste = floatingPasteRef.current;
+    const raw = rawCanvasRef.current;
+    const ctx = raw?.getContext('2d', { willReadFrequently: true });
+    if (!paste || !raw || !ctx) return;
+    pushUndoSnapshot();
+    const base = ctx.getImageData(0, 0, raw.width, raw.height);
+    commitFloatingPasteToImageData(base, paste.imageData, paste.x, paste.y);
+    ctx.putImageData(base, 0, 0);
+    setFloatingPaste(null);
+    setSelection({ x: paste.x, y: paste.y, w: paste.w, h: paste.h });
+    setSelectionSource('edit');
+    setBrushDirty(true);
+    syncDisplayCanvas(null);
+  }, [pushUndoSnapshot, syncDisplayCanvas]);
 
   const handleUndo = useCallback(() => {
-    const canvas = editCanvasRef.current;
-    const ctx = canvas?.getContext('2d', { willReadFrequently: true });
-    if (!canvas || !ctx || undoStackRef.current.length === 0) return;
-    redoStackRef.current.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
+    if (floatingPasteRef.current) {
+      setFloatingPaste(null);
+      syncDisplayCanvas(null);
+      return;
+    }
+    const raw = rawCanvasRef.current;
+    const ctx = raw?.getContext('2d', { willReadFrequently: true });
+    if (!raw || !ctx || undoStackRef.current.length === 0) return;
+    redoStackRef.current.push(ctx.getImageData(0, 0, raw.width, raw.height));
     const prev = undoStackRef.current.pop()!;
     ctx.putImageData(prev, 0, 0);
     setHistoryMeta({ undo: undoStackRef.current.length, redo: redoStackRef.current.length });
     setBrushDirty(undoStackRef.current.length > 0);
-  }, []);
+    syncDisplayCanvas();
+  }, [syncDisplayCanvas]);
 
   const handleRedo = useCallback(() => {
-    const canvas = editCanvasRef.current;
-    const ctx = canvas?.getContext('2d', { willReadFrequently: true });
-    if (!canvas || !ctx || redoStackRef.current.length === 0) return;
-    undoStackRef.current.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
+    const raw = rawCanvasRef.current;
+    const ctx = raw?.getContext('2d', { willReadFrequently: true });
+    if (!raw || !ctx || redoStackRef.current.length === 0) return;
+    undoStackRef.current.push(ctx.getImageData(0, 0, raw.width, raw.height));
     const next = redoStackRef.current.pop()!;
     ctx.putImageData(next, 0, 0);
     setHistoryMeta({ undo: undoStackRef.current.length, redo: redoStackRef.current.length });
     setBrushDirty(true);
-  }, []);
+    syncDisplayCanvas();
+  }, [syncDisplayCanvas]);
+
+  const handleCopySelection = useCallback(() => {
+    if (floatingPasteRef.current) {
+      const fp = floatingPasteRef.current;
+      clipboardRef.current = new ImageData(new Uint8ClampedArray(fp.imageData.data), fp.w, fp.h);
+      setHasClipboard(true);
+      setBrushHint(`已复制浮动选区 ${fp.w}×${fp.h}`);
+      return;
+    }
+    if (!selection) {
+      setBrushTool('select');
+      setBrushHint('请先用「选区」在画布或左侧原图上框选要复制的区域');
+      return;
+    }
+    const { x, y, w, h } = selection;
+    if (selectionSource === 'orig' && origImgEl) {
+      const tmp = document.createElement('canvas');
+      tmp.width = w;
+      tmp.height = h;
+      const tctx = tmp.getContext('2d', { willReadFrequently: true });
+      if (!tctx) return;
+      tctx.drawImage(origImgEl, x, y, w, h, 0, 0, w, h);
+      clipboardRef.current = tctx.getImageData(0, 0, w, h);
+      setHasClipboard(true);
+      setBrushHint(`已从原图复制 ${w}×${h} 像素，按 Ctrl+V 或点「粘贴」放置`);
+      return;
+    }
+    const raw = rawCanvasRef.current;
+    const ctx = raw?.getContext('2d', { willReadFrequently: true });
+    if (!raw || !ctx) return;
+    clipboardRef.current = ctx.getImageData(x, y, w, h);
+    setHasClipboard(true);
+    setBrushHint(`已复制 ${w}×${h} 像素，按 Ctrl+V 或点「粘贴」放置`);
+  }, [selection, selectionSource, origImgEl]);
+
+  const handleCutSelection = useCallback(() => {
+    if (floatingPasteRef.current) {
+      const fp = floatingPasteRef.current;
+      clipboardRef.current = new ImageData(new Uint8ClampedArray(fp.imageData.data), fp.w, fp.h);
+      setHasClipboard(true);
+      setFloatingPaste(null);
+      syncDisplayCanvas(null);
+      setBrushHint(`已剪切浮动选区 ${fp.w}×${fp.h}`);
+      return;
+    }
+    if (!selection) {
+      setBrushTool('select');
+      setBrushHint('请先用「选区」在右侧画布上框选要剪切的区域');
+      return;
+    }
+    if (selectionSource === 'orig') {
+      setBrushHint('左侧原图只读，无法剪切（请点「复制」后再粘贴到右侧画布）');
+      return;
+    }
+    const raw = rawCanvasRef.current;
+    const ctx = raw?.getContext('2d', { willReadFrequently: true });
+    if (!raw || !ctx) return;
+    const { x, y, w, h } = selection;
+    pushUndoSnapshot();
+    clipboardRef.current = ctx.getImageData(x, y, w, h);
+    ctx.clearRect(x, y, w, h);
+    setHasClipboard(true);
+    setBrushDirty(true);
+    syncDisplayCanvas();
+    setBrushHint(`已剪切 ${w}×${h} 像素，按 Ctrl+V 或点「粘贴」放置`);
+  }, [selection, selectionSource, pushUndoSnapshot, syncDisplayCanvas]);
+
+  const handlePasteClipboard = useCallback(() => {
+    const clip = clipboardRef.current;
+    if (!clip || !texture) {
+      setBrushHint('剪贴板为空，请先框选并复制或剪切');
+      return;
+    }
+    if (floatingPasteRef.current) {
+      commitFloatingPaste();
+    }
+    const startX = selection ? Math.max(0, Math.min(texture.width - clip.width, selection.x)) : 4;
+    const startY = selection ? Math.max(0, Math.min(texture.height - clip.height, selection.y)) : 4;
+    const copy = new ImageData(new Uint8ClampedArray(clip.data), clip.width, clip.height);
+    const nextPaste: FloatingPaste = { x: startX, y: startY, w: clip.width, h: clip.height, imageData: copy };
+    setBrushTool('select');
+    setFloatingPaste(nextPaste);
+    setBrushHint('拖动选框调整位置（方向键 1px 微调），回车或点外部落定，Esc 取消');
+  }, [selection, texture, commitFloatingPaste]);
+
+  const handleDeleteSelection = useCallback(() => {
+    if (floatingPasteRef.current) {
+      setFloatingPaste(null);
+      syncDisplayCanvas(null);
+      setBrushHint('已取消粘贴');
+      return;
+    }
+    if (!selection || selectionSource !== 'edit') return;
+    const raw = rawCanvasRef.current;
+    const ctx = raw?.getContext('2d', { willReadFrequently: true });
+    if (!raw || !ctx) return;
+    pushUndoSnapshot();
+    ctx.clearRect(selection.x, selection.y, selection.w, selection.h);
+    setBrushDirty(true);
+    syncDisplayCanvas();
+  }, [selection, selectionSource, pushUndoSnapshot, syncDisplayCanvas]);
 
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.code === 'Space') spaceDownRef.current = true;
-      if (tool === 'brush' && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      if (tool !== 'brush') return;
+
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && key === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
+        return;
       }
-      if (tool === 'brush' && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+      if ((e.ctrlKey || e.metaKey) && key === 'y') {
         e.preventDefault();
         handleRedo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && key === 'c') {
+        e.preventDefault();
+        handleCopySelection();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && key === 'x') {
+        e.preventDefault();
+        handleCutSelection();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && key === 'v') {
+        e.preventDefault();
+        handlePasteClipboard();
+        return;
+      }
+      if (e.key === 'Enter' && floatingPasteRef.current) {
+        e.preventDefault();
+        commitFloatingPaste();
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (floatingPasteRef.current) {
+          e.preventDefault();
+          setFloatingPaste(null);
+          syncDisplayCanvas(null);
+        } else if (selection) {
+          e.preventDefault();
+          setSelection(null);
+        }
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && (floatingPasteRef.current || selection)) {
+        e.preventDefault();
+        handleDeleteSelection();
+        return;
+      }
+      if (floatingPasteRef.current && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+        e.preventDefault();
+        const dx = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+        const dy = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
+        setFloatingPaste((prev) => (prev ? { ...prev, x: prev.x + dx, y: prev.y + dy } : null));
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -568,7 +926,18 @@ export function PreviewCanvas({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [tool, handleUndo, handleRedo]);
+  }, [
+    tool,
+    selection,
+    handleUndo,
+    handleRedo,
+    handleCopySelection,
+    handleCutSelection,
+    handlePasteClipboard,
+    handleDeleteSelection,
+    commitFloatingPaste,
+    syncDisplayCanvas,
+  ]);
 
   if (!texture) {
     return (
@@ -589,14 +958,18 @@ export function PreviewCanvas({
   };
 
   const samplePixelColor = (source: 'orig' | 'edit', x: number, y: number) => {
-    if (source === 'edit' && editCanvasRef.current) {
-      const ctx = editCanvasRef.current.getContext('2d', { willReadFrequently: true });
+    if (source === 'edit' && rawCanvasRef.current) {
+      const ctx = rawCanvasRef.current.getContext('2d', { willReadFrequently: true });
       if (ctx) {
         const px = ctx.getImageData(x, y, 1, 1).data;
         if (px[3] > 0) {
-          setBrushColor(rgbaToHex(px[0], px[1], px[2]));
+          const hex = rgbaToHex(px[0], px[1], px[2]);
+          setBrushColor(hex);
+          setBrushAlpha(px[3]);
           setBrushTool('pencil');
-          setBrushHint(`已吸取颜色 ${rgbaToHex(px[0], px[1], px[2])}`);
+          setBrushHint(`已吸取真实像素 ${hex} (α=${px[3]}, ${Math.round((px[3] / 255) * 100)}%)`);
+        } else {
+          setBrushHint('该像素为全透明 (α=0)');
         }
       }
       return;
@@ -605,32 +978,39 @@ export function PreviewCanvas({
       const tmp = document.createElement('canvas');
       tmp.width = 1;
       tmp.height = 1;
-      const ctx = tmp.getContext('2d');
+      const ctx = tmp.getContext('2d', { willReadFrequently: true });
       if (ctx) {
         ctx.drawImage(origImgEl, x, y, 1, 1, 0, 0, 1, 1);
         const px = ctx.getImageData(0, 0, 1, 1).data;
         if (px[3] > 0) {
-          setBrushColor(rgbaToHex(px[0], px[1], px[2]));
+          const hex = rgbaToHex(px[0], px[1], px[2]);
+          setBrushColor(hex);
+          setBrushAlpha(px[3]);
           setBrushTool('pencil');
-          setBrushHint(`已从原图吸取颜色 ${rgbaToHex(px[0], px[1], px[2])}`);
+          setBrushHint(`已从原图吸取 ${hex} (α=${px[3]}, ${Math.round((px[3] / 255) * 100)}%)`);
+        } else {
+          setBrushHint('原图该像素为全透明 (α=0)');
         }
       }
     }
   };
 
   const paintPixelAt = (x: number, y: number) => {
-    const canvas = editCanvasRef.current;
-    const ctx = canvas?.getContext('2d', { willReadFrequently: true });
-    if (!canvas || !ctx) return;
-    const half = Math.floor(brushSize / 2);
-    const x0 = x - half;
-    const y0 = y - half;
+    const raw = rawCanvasRef.current;
+    const disp = editCanvasRef.current;
+    const rawCtx = raw?.getContext('2d', { willReadFrequently: true });
+    const dispCtx = disp?.getContext('2d', { willReadFrequently: true });
+    if (!raw || !disp || !rawCtx || !dispCtx) return;
+
     if (brushTool === 'eraser') {
-      ctx.clearRect(x0, y0, brushSize, brushSize);
+      stampExactRgba(rawCtx, raw.width, raw.height, x, y, brushSize, [0, 0, 0, 0]);
+      stampExactRgba(dispCtx, disp.width, disp.height, x, y, brushSize, [0, 0, 0, 0]);
     } else if (brushTool === 'pencil') {
       const [r, g, b] = hexToRgba(brushColor);
-      ctx.fillStyle = `rgb(${r},${g},${b})`;
-      ctx.fillRect(x0, y0, brushSize, brushSize);
+      const rawRgba: [number, number, number, number] = [r, g, b, brushAlpha];
+      const dispRgba = applyExposureToSingleRgba(rawRgba, effectiveExposure);
+      stampExactRgba(rawCtx, raw.width, raw.height, x, y, brushSize, rawRgba);
+      stampExactRgba(dispCtx, disp.width, disp.height, x, y, brushSize, dispRgba);
     }
   };
 
@@ -657,6 +1037,13 @@ export function PreviewCanvas({
     }
   };
 
+  const selectSubTool = (next: BrushSubTool) => {
+    if (floatingPasteRef.current && next !== 'select') {
+      commitFloatingPaste();
+    }
+    setBrushTool(next);
+  };
+
   // Pointer Events on editable canvas for reliable cross-browser drawing
   const handleBrushPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button === 1 || spaceDownRef.current) return;
@@ -667,19 +1054,52 @@ export function PreviewCanvas({
     setBrushHint('');
 
     const pt = getPixelCoords(e);
+
+    // If a floating paste is active, drag inside it or click outside to commit
+    const fp = floatingPasteRef.current;
+    if (fp) {
+      if (pt.x >= fp.x && pt.x < fp.x + fp.w && pt.y >= fp.y && pt.y < fp.y + fp.h) {
+        pasteDragOffsetRef.current = { dx: pt.x - fp.x, dy: pt.y - fp.y };
+        return;
+      }
+      commitFloatingPaste();
+      if (brushTool === 'select') return;
+    }
+
     if (brushTool === 'eyedropper') {
       samplePixelColor('edit', pt.x, pt.y);
       return;
     }
 
-    const canvas = editCanvasRef.current;
-    const ctx = canvas?.getContext('2d', { willReadFrequently: true });
-    if (canvas && ctx) {
-      undoStackRef.current.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
-      if (undoStackRef.current.length > 40) undoStackRef.current.shift();
-      redoStackRef.current = [];
-      setHistoryMeta({ undo: undoStackRef.current.length, redo: 0 });
+    if (brushTool === 'select') {
+      selectDragStartRef.current = { x: pt.x, y: pt.y, source: 'edit' };
+      setSelectionSource('edit');
+      setSelection({ x: pt.x, y: pt.y, w: 1, h: 1 });
+      return;
     }
+
+    if (brushTool === 'bucket') {
+      const raw = rawCanvasRef.current;
+      const ctx = raw?.getContext('2d', { willReadFrequently: true });
+      if (!raw || !ctx) return;
+      const imgData = ctx.getImageData(0, 0, raw.width, raw.height);
+      const [r, g, b] = hexToRgba(brushColor);
+      // Save snapshot before mutation
+      const before = new ImageData(new Uint8ClampedArray(imgData.data), imgData.width, imgData.height);
+      const changed = floodFillImageData(imgData, pt.x, pt.y, [r, g, b, brushAlpha]);
+      if (changed) {
+        undoStackRef.current.push(before);
+        if (undoStackRef.current.length > 40) undoStackRef.current.shift();
+        redoStackRef.current = [];
+        setHistoryMeta({ undo: undoStackRef.current.length, redo: 0 });
+        ctx.putImageData(imgData, 0, 0);
+        syncDisplayCanvas();
+        setBrushDirty(true);
+      }
+      return;
+    }
+
+    pushUndoSnapshot();
     isDrawingRef.current = true;
     lastDrawPtRef.current = pt;
     paintPixelAt(pt.x, pt.y);
@@ -689,6 +1109,25 @@ export function PreviewCanvas({
   const handleBrushPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const pt = getPixelCoords(e);
     setCursorPx(pt);
+
+    if (pasteDragOffsetRef.current && floatingPasteRef.current) {
+      e.stopPropagation();
+      const { dx, dy } = pasteDragOffsetRef.current;
+      setFloatingPaste((prev) => (prev ? { ...prev, x: pt.x - dx, y: pt.y - dy } : null));
+      return;
+    }
+
+    if (selectDragStartRef.current && selectDragStartRef.current.source === 'edit') {
+      e.stopPropagation();
+      const s = selectDragStartRef.current;
+      const x0 = Math.min(s.x, pt.x);
+      const y0 = Math.min(s.y, pt.y);
+      const w = Math.abs(pt.x - s.x) + 1;
+      const h = Math.abs(pt.y - s.y) + 1;
+      setSelection({ x: x0, y: y0, w, h });
+      return;
+    }
+
     if (!isDrawingRef.current || !lastDrawPtRef.current) return;
     e.stopPropagation();
     paintLine(lastDrawPtRef.current.x, lastDrawPtRef.current.y, pt.x, pt.y);
@@ -699,16 +1138,23 @@ export function PreviewCanvas({
     if (e && e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+    pasteDragOffsetRef.current = null;
+    if (selectDragStartRef.current?.source === 'edit') {
+      selectDragStartRef.current = null;
+    }
     isDrawingRef.current = false;
     lastDrawPtRef.current = null;
   };
 
   const handleSaveBrush = async () => {
-    const canvas = editCanvasRef.current;
-    if (!canvas) return;
+    if (floatingPasteRef.current) {
+      commitFloatingPaste();
+    }
+    const raw = rawCanvasRef.current;
+    if (!raw) return;
     setSavingBrush(true);
     try {
-      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+      const blob = await new Promise<Blob | null>((resolve) => raw.toBlob(resolve, 'image/png'));
       if (blob) {
         await onSavePixelEdit(blob);
         setBrushDirty(false);
@@ -771,11 +1217,16 @@ export function PreviewCanvas({
     if (e.button === 1 || spaceDownRef.current) return;
     if (tool === 'brush' && surfaceKind === 'orig') {
       e.stopPropagation();
+      const pt = getPixelCoords(e);
       if (brushTool === 'eyedropper') {
-        const pt = getPixelCoords(e);
         samplePixelColor('orig', pt.x, pt.y);
+      } else if (brushTool === 'select') {
+        selectDragStartRef.current = { x: pt.x, y: pt.y, source: 'orig' };
+        setSelectionSource('orig');
+        setSelection({ x: pt.x, y: pt.y, w: 1, h: 1 });
+        setBrushHint('已框选原图区域，按 Ctrl+C 或点「复制」后再粘贴到右侧画布');
       } else {
-        setBrushHint('左侧为只读原图，请在右侧绿色边框的「可绘制画布」上画画（或点击上方「仅看画布」）');
+        setBrushHint('左侧为只读原图（可用吸管取色或选区复制），请在右侧绿色边框的「可绘制画布」上绘制');
       }
       return;
     }
@@ -789,12 +1240,26 @@ export function PreviewCanvas({
   const handleSurfaceMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     const pt = getPixelCoords(e);
     setCursorPx(pt);
+    if (tool === 'brush' && selectDragStartRef.current?.source === 'orig') {
+      const s = selectDragStartRef.current;
+      setSelection({
+        x: Math.min(s.x, pt.x),
+        y: Math.min(s.y, pt.y),
+        w: Math.abs(pt.x - s.x) + 1,
+        h: Math.abs(pt.y - s.y) + 1,
+      });
+      return;
+    }
     if (tool === 'annotate' && dragStart) {
       setDragCurr(pt);
     }
   };
 
   const handleSurfaceMouseUp = () => {
+    if (selectDragStartRef.current?.source === 'orig') {
+      selectDragStartRef.current = null;
+      return;
+    }
     if (tool !== 'annotate' || !dragStart || !dragCurr) return;
     const x = Math.min(dragStart.x, dragCurr.x);
     const y = Math.min(dragStart.y, dragCurr.y);
@@ -844,12 +1309,22 @@ export function PreviewCanvas({
         : tool === 'brush'
           ? brushTool === 'eyedropper'
             ? 'cursor-copy'
-            : options?.isEditableCanvas
+            : brushTool === 'select'
               ? 'cursor-crosshair'
-              : 'cursor-not-allowed'
+              : options?.isEditableCanvas
+                ? 'cursor-crosshair'
+                : 'cursor-not-allowed'
           : isPanning
             ? 'cursor-grabbing'
             : 'cursor-grab';
+
+    const surfaceImgEl = surfaceKind === 'orig' ? origImgEl : locImgEl || origImgEl;
+    const showSelectionHere =
+      tool === 'brush' &&
+      selection &&
+      !floatingPaste &&
+      ((options?.isEditableCanvas && selectionSource === 'edit') ||
+        (!options?.isEditableCanvas && surfaceKind === 'orig' && selectionSource === 'orig'));
 
     return (
       <div
@@ -877,21 +1352,26 @@ export function PreviewCanvas({
             className="pixelated relative z-10 block"
           />
         ) : (
-          <img
-            src={imgSrc}
+          <ExposureCanvasImage
+            imgEl={surfaceImgEl}
+            fallbackSrc={imgSrc}
             alt={texture.pack_rel_path}
-            draggable={false}
-            style={{ width: scaledW, height: scaledH }}
+            width={scaledW}
+            height={scaledH}
+            exposureGain={effectiveExposure}
             className="pixelated relative z-10 block"
           />
         )}
 
         {options?.overlapTopSrc && (
-          <img
-            src={options.overlapTopSrc}
+          <ExposureCanvasImage
+            imgEl={locImgEl}
+            fallbackSrc={options.overlapTopSrc}
             alt="localized overlap"
-            draggable={false}
-            style={{ width: scaledW, height: scaledH, opacity: overlapOpacity }}
+            width={scaledW}
+            height={scaledH}
+            exposureGain={effectiveExposure}
+            style={{ opacity: overlapOpacity }}
             className="pixelated pointer-events-none absolute inset-0 z-20"
           />
         )}
@@ -904,6 +1384,38 @@ export function PreviewCanvas({
             style={{ width: scaledW, height: scaledH, opacity: diffOpacity }}
             className="pixelated pointer-events-none absolute inset-0 z-20"
           />
+        )}
+
+        {showSelectionHere && selection && (
+          <div
+            style={{
+              left: selection.x * zoom,
+              top: selection.y * zoom,
+              width: selection.w * zoom,
+              height: selection.h * zoom,
+            }}
+            className="pointer-events-none absolute z-30 border-2 border-dashed border-sky-400 bg-sky-400/10"
+          >
+            <span className="absolute -top-5 left-0 whitespace-nowrap rounded bg-sky-600/90 px-1 py-0.5 font-mono text-[10px] text-white shadow">
+              {selection.w}×{selection.h}
+            </span>
+          </div>
+        )}
+
+        {options?.isEditableCanvas && floatingPaste && (
+          <div
+            style={{
+              left: floatingPaste.x * zoom,
+              top: floatingPaste.y * zoom,
+              width: floatingPaste.w * zoom,
+              height: floatingPaste.h * zoom,
+            }}
+            className="pointer-events-none absolute z-30 border-2 border-dashed border-amber-300 bg-amber-300/10 shadow-[0_0_10px_rgba(251,191,36,0.35)]"
+          >
+            <span className="absolute -top-5 left-0 whitespace-nowrap rounded bg-amber-500 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-950 shadow">
+              粘贴 ({floatingPaste.x},{floatingPaste.y}) {floatingPaste.w}×{floatingPaste.h} · 拖动移动 / 回车落定
+            </span>
+          </div>
         )}
 
         {annotations.map((ann, idx) => (
@@ -946,6 +1458,9 @@ export function PreviewCanvas({
       </div>
     );
   };
+
+  const showNonInGameExposure =
+    viewMode !== 'model_3d' && !(viewMode === 'uv_cards' && hasGeoScene && uvSubMode === 'ingame');
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-[#0e1017]">
@@ -1029,6 +1544,63 @@ export function PreviewCanvas({
               ))}
             </select>
           </div>
+
+          {showNonInGameExposure && (
+            <div
+              title={
+                autoExposureInfo.isLowAlpha
+                  ? `检测到低透明度贴图（中位 α=${autoExposureInfo.medianAlpha}），仅调整预览曝光，画笔与保存始终写入真实透明度`
+                  : '非游戏内预览曝光补偿（不影响原图与保存的真实像素/透明度）'
+              }
+              className={`flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] ${
+                Math.abs(effectiveExposure - 1) >= 0.01
+                  ? 'border-amber-500/50 bg-amber-950/30 text-amber-200'
+                  : 'border-slate-800 bg-[#0d1017] text-slate-400'
+              }`}
+            >
+              <Sun className="h-3.5 w-3.5 text-amber-400" />
+              <span>曝光:</span>
+              <button
+                onClick={() => setExposureMode('auto')}
+                className={`rounded px-1.5 py-0.5 text-[10px] ${
+                  exposureMode === 'auto'
+                    ? 'bg-amber-500 font-semibold text-slate-950'
+                    : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                }`}
+              >
+                自动{autoExposureInfo.isLowAlpha ? ` ${autoExposureInfo.autoGain.toFixed(1)}×` : ''}
+              </button>
+              <button
+                onClick={() => {
+                  setExposureMode('manual');
+                  setManualExposure(1);
+                }}
+                title="恢复原始透明度与亮度 (1.0×)，同步查看画笔真实透明度效果"
+                className={`rounded px-1.5 py-0.5 text-[10px] ${
+                  Math.abs(effectiveExposure - 1) < 0.01 && exposureMode === 'manual'
+                    ? 'bg-emerald-500 font-semibold text-slate-950'
+                    : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                }`}
+              >
+                原透明度
+              </button>
+              <input
+                type="range"
+                min={0.5}
+                max={8}
+                step={0.1}
+                value={effectiveExposure}
+                onChange={(e) => {
+                  setExposureMode('manual');
+                  setManualExposure(parseFloat(e.target.value));
+                }}
+                className="w-16 accent-amber-400"
+              />
+              <span className="w-8 text-right font-mono text-[10px] text-amber-300">
+                {effectiveExposure.toFixed(1)}×
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Right tools */}
@@ -1090,7 +1662,7 @@ export function PreviewCanvas({
                     if (viewMode === 'diff_overlay') setViewMode('side_by_side');
                     setOverlapAlign(false);
                   }}
-                  title="像素画笔模式：吸管取色、画笔、橡皮直接微调像素"
+                  title="像素画笔模式：画笔、油漆桶、选区剪切复制、透明度微调"
                   className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
                     tool === 'brush' ? 'bg-emerald-500/30 font-medium text-emerald-200' : 'text-slate-400 hover:text-white'
                   }`}
@@ -1139,7 +1711,7 @@ export function PreviewCanvas({
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-1 rounded bg-[#0d1017] p-0.5">
               <button
-                onClick={() => setBrushTool('pencil')}
+                onClick={() => selectSubTool('pencil')}
                 className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
                   brushTool === 'pencil' ? 'bg-emerald-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
                 }`}
@@ -1147,7 +1719,16 @@ export function PreviewCanvas({
                 <Paintbrush className="h-3 w-3" /> 画笔
               </button>
               <button
-                onClick={() => setBrushTool('eraser')}
+                onClick={() => selectSubTool('bucket')}
+                title="油漆桶：按当前颜色与透明度填充连续同色区域"
+                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
+                  brushTool === 'bucket' ? 'bg-cyan-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <PaintBucket className="h-3 w-3" /> 油漆桶
+              </button>
+              <button
+                onClick={() => selectSubTool('eraser')}
                 className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
                   brushTool === 'eraser' ? 'bg-rose-500 font-semibold text-white' : 'text-slate-300 hover:text-white'
                 }`}
@@ -1155,14 +1736,70 @@ export function PreviewCanvas({
                 <Eraser className="h-3 w-3" /> 橡皮
               </button>
               <button
-                onClick={() => setBrushTool('eyedropper')}
-                title="点击原图或画布任意像素吸取颜色"
+                onClick={() => selectSubTool('eyedropper')}
+                title="点击原图或画布任意像素吸取真实颜色与透明度"
                 className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
                   brushTool === 'eyedropper' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
                 }`}
               >
                 <Pipette className="h-3 w-3" /> 吸管
               </button>
+              <button
+                onClick={() => selectSubTool('select')}
+                title="框选区域（支持在右侧画布剪切/复制，或在左侧原图框选复制）"
+                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
+                  brushTool === 'select' ? 'bg-sky-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <SquareDashed className="h-3 w-3" /> 选区
+              </button>
+            </div>
+
+            {/* Cut / Copy / Paste actions */}
+            <div className="flex items-center gap-1 rounded bg-[#0d1017] p-0.5">
+              <button
+                onClick={handleCutSelection}
+                title="剪切选区 (Ctrl+X)"
+                className="flex items-center gap-1 rounded px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-white"
+              >
+                <Scissors className="h-3 w-3" /> 剪切
+              </button>
+              <button
+                onClick={handleCopySelection}
+                title="复制选区 (Ctrl+C)"
+                className="flex items-center gap-1 rounded px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-white"
+              >
+                <Copy className="h-3 w-3" /> 复制
+              </button>
+              <button
+                onClick={handlePasteClipboard}
+                disabled={!hasClipboard}
+                title="粘贴剪贴板内容 (Ctrl+V)"
+                className="flex items-center gap-1 rounded px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-35"
+              >
+                <ClipboardPaste className="h-3 w-3" /> 粘贴
+              </button>
+              {floatingPaste && (
+                <>
+                  <button
+                    onClick={commitFloatingPaste}
+                    title="落定粘贴 (Enter)"
+                    className="flex items-center gap-0.5 rounded bg-amber-500 px-2 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400"
+                  >
+                    <Check className="h-3 w-3" /> 落定
+                  </button>
+                  <button
+                    onClick={() => {
+                      setFloatingPaste(null);
+                      syncDisplayCanvas(null);
+                    }}
+                    title="取消粘贴 (Esc)"
+                    className="flex items-center gap-0.5 rounded bg-slate-700 px-1.5 py-1 text-[11px] text-slate-200 hover:bg-slate-600"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -1171,7 +1808,7 @@ export function PreviewCanvas({
                 value={brushColor}
                 onChange={(e) => {
                   setBrushColor(e.target.value.toUpperCase());
-                  if (brushTool === 'eraser') setBrushTool('pencil');
+                  if (brushTool === 'eraser') selectSubTool('pencil');
                 }}
                 className="h-6 w-7 cursor-pointer rounded border border-slate-600 bg-transparent"
               />
@@ -1182,7 +1819,7 @@ export function PreviewCanvas({
                     key={hex}
                     onClick={() => {
                       setBrushColor(hex);
-                      if (brushTool === 'eraser') setBrushTool('pencil');
+                      if (brushTool === 'eraser') selectSubTool('pencil');
                     }}
                     style={{ backgroundColor: hex }}
                     title={hex}
@@ -1192,6 +1829,30 @@ export function PreviewCanvas({
                   />
                 ))}
               </div>
+            </div>
+
+            {/* Brush Alpha (0-255) */}
+            <div
+              title="画笔/油漆桶写入的真实透明度 (α: 1–255)；在自动曝光提亮预览时仍按此真实透明度写入"
+              className="flex items-center gap-1.5 rounded bg-[#0d1017] px-2 py-0.5 text-[11px] text-slate-300"
+            >
+              <span className="text-slate-400">透明度:</span>
+              <input
+                type="range"
+                min={1}
+                max={255}
+                step={1}
+                value={brushAlpha}
+                onChange={(e) => setBrushAlpha(parseInt(e.target.value, 10))}
+                className="w-16 accent-emerald-400"
+              />
+              <button
+                onClick={() => setBrushAlpha(255)}
+                title="点击重置为不透明 (255)"
+                className="font-mono text-[11px] text-emerald-300 hover:underline"
+              >
+                α{brushAlpha} ({Math.round((brushAlpha / 255) * 100)}%)
+              </button>
             </div>
 
             <div className="flex items-center gap-1 text-[11px] text-slate-400">
@@ -1221,7 +1882,7 @@ export function PreviewCanvas({
             {brushHint && <span className="text-[11px] text-amber-300">{brushHint}</span>}
             <button
               onClick={handleUndo}
-              disabled={historyMeta.undo === 0}
+              disabled={historyMeta.undo === 0 && !floatingPaste}
               title="撤销 (Ctrl+Z)"
               className="rounded bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 disabled:opacity-30"
             >
@@ -1380,6 +2041,7 @@ export function PreviewCanvas({
                       backdropColor={resolvedBackdrop.color}
                       slice={s}
                       index={idx}
+                      exposureGain={effectiveExposure}
                     />
                   ))}
                 </div>
@@ -1419,7 +2081,13 @@ export function PreviewCanvas({
                   <div>
                     <div className="mb-1.5 text-xs font-medium text-slate-400">
                       原图 ({texture.width}×{texture.height})
-                      {tool === 'brush' ? (brushTool === 'eyedropper' ? ' · 点击吸取颜色' : ' · 只读参照') : ''}
+                      {tool === 'brush'
+                        ? brushTool === 'eyedropper'
+                          ? ' · 点击吸取真实颜色与透明度'
+                          : brushTool === 'select'
+                            ? ' · 可框选复制区域'
+                            : ' · 只读参照'
+                        : ''}
                     </div>
                     {renderInteractiveSurface(origUrl, 'orig')}
                   </div>
