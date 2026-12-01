@@ -176,6 +176,55 @@ def format_texture_traits(traits: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _make_coord_grid_overlay(orig_png_path: Path) -> tuple[bytes, int] | None:
+    """Render a crisp pixel-coordinate grid + ruler margins over a copy of the texture.
+
+    Returns (png_bytes, grid_step) so Vision LLMs can read exact original pixel (x, y)
+    coordinates without guessing.
+    """
+    try:
+        with Image.open(orig_png_path) as im:
+            base = im.convert("RGBA")
+        w, h = base.size
+        step = 16 if max(w, h) <= 128 else 32 if max(w, h) <= 512 else 64
+        scale = 2 if max(w, h) <= 256 else 1
+        sw, sh = w * scale, h * scale
+        margin = 26
+
+        # Dark slate canvas with ruler margins on top & left so labels never obscure pixels
+        canvas = Image.new("RGBA", (sw + margin, sh + margin), (18, 22, 32, 255))
+        scaled = base.resize((sw, sh), Image.Resampling.NEAREST) if scale > 1 else base
+        canvas.alpha_composite(scaled, (margin, margin))
+
+        overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        od = ImageDraw.Draw(overlay)
+
+        for x in range(0, w + 1, step):
+            px = margin + x * scale
+            is_major = (x % (step * 2) == 0)
+            line_col = (255, 196, 64, 150) if is_major else (56, 210, 255, 95)
+            od.line([(px, margin), (px, margin + sh)], fill=line_col, width=1)
+            if x < w:
+                od.line([(px, margin - 4), (px, margin)], fill=(255, 220, 120, 220), width=1)
+                od.text((px + 2, 4), str(x), fill=(255, 225, 140, 255) if is_major else (160, 225, 255, 230))
+
+        for y in range(0, h + 1, step):
+            py = margin + y * scale
+            is_major = (y % (step * 2) == 0)
+            line_col = (255, 196, 64, 150) if is_major else (56, 210, 255, 95)
+            od.line([(margin, py), (margin + sw, py)], fill=line_col, width=1)
+            if y < h:
+                od.line([(margin - 4, py), (margin, py)], fill=(255, 220, 120, 220), width=1)
+                od.text((2, py + 2), str(y), fill=(255, 225, 140, 255) if is_major else (160, 225, 255, 230))
+
+        canvas.alpha_composite(overlay)
+        buf = io.BytesIO()
+        canvas.save(buf, format="PNG")
+        return buf.getvalue(), step
+    except Exception:
+        return None
+
+
 def build_initial_localization_request(
     orig_png_path: Path,
     pack_rel_path: str,
@@ -196,12 +245,18 @@ def build_initial_localization_request(
     )
     uv_text = json.dumps(uv_slices[:80], ensure_ascii=False, indent=2) if uv_slices else "（未提供 UV 切片，请根据图像布局自动对齐）"
     traits_text = format_texture_traits(detect_texture_traits(orig_png_path, uv_slices))
+    grid_res = _make_coord_grid_overlay(orig_png_path)
+    grid_note = (
+        f"\n- 坐标标尺图：附图 2 叠加了 `step={grid_res[1]}px` 的像素坐标网格与标尺（刻度为原图像素坐标），请直接读图定位每个英文文字块与图标的安全边界，切勿凭感觉盲猜坐标。"
+        if grid_res
+        else ""
+    )
 
     user_text = f"""请为以下 MCBE 贴图编写完整的 1-bit 像素汉化 Python 脚本：
 
 - 贴图路径：`{pack_rel_path}`
 - 图像尺寸：`{width} × {height}` px (RGBA)
-- 本地可用字体：{', '.join(available_fonts) if available_fonts else '未检测到字体'}
+- 本地可用字体：{', '.join(available_fonts) if available_fonts else '未检测到字体'}{grid_note}
 
 ### 检测到的贴图特征（自动启发式，请结合图像核实）
 {traits_text}
@@ -218,6 +273,13 @@ def build_initial_localization_request(
 {user_instruction.strip() or '请完整汉化图中所有英文文本，严格遵循 SKILL 规范并保护所有图标与底纹。'}
 """
     images = [ImageInput(label=f"Original Texture ({width}x{height})", png_bytes=orig_png_path.read_bytes())]
+    if grid_res:
+        images.append(
+            ImageInput(
+                label=f"Coordinate Reference Grid (step={grid_res[1]}px, original pixel coords on top/left rulers)",
+                png_bytes=grid_res[0],
+            )
+        )
     return user_text, images
 
 

@@ -37,13 +37,14 @@ Fusion pixel fonts have top bearing; locate the real glyph top with a test rende
 ## 4. Background Restoration
 
 Wipe only the English glyph area (bbox + shadow + 1px margin), choosing per block:
+* First verify from the attached **Coordinate Reference Grid** and `orig_arr` that every wipe box actually contains the target English text pixels (never wipe an empty wrong-Y box while leaving English untouched!).
 * `transparent` → `restore_background(..., mode="transparent")` (RGBA 0,0,0,0).
 * `flat` → `mode="median"` with a sample box of nearby clean background.
-* `textured` → `mode="tile"` with a clean sample patch of the same texture; never paint a flat rectangle over parchment/gradients.
+* `textured` → `mode="tile"` with a `sample_box` taken strictly from a **pure background patch** (far from icons, illustrations, borders, or other text — never let `sample_box` overlap any sprite, or `tile` will smear stripes across the page!).
 
 ## 5. Protection
 
-* Before wiping, copy every non-text element (icons, item sprites, bullets, dividers, frames, borders, recipe grids, numbers that stay numeric) and paste them back verbatim after rendering.
+* Before wiping, copy every non-text element (icons, item sprites, illustrations, bullets, dividers, frames, borders, recipe grids, numbers that stay numeric) and paste them back verbatim after rendering.
 * Never use connected-component filtering to decide what is an icon; use explicit rectangles.
 * Leave stylized artistic logos / title art untouched unless the user explicitly asks to redraw them.
 
@@ -51,7 +52,7 @@ Wipe only the English glyph area (bbox + shadow + 1px margin), choosing per bloc
 
 * Never merge separate original blocks; each Chinese block stays inside its original block region (plus at most the free space up to the next element).
 * Line height for wrapped Chinese: font size + 1 (8→9, 10→11, 12→13) unless the original pitch is larger.
-* Overflow handling order: (1) shorter, natural translation; (2) wrap within the block; (3) step down one font size; never let text exceed the block or texture bounds.
+* Overflow handling order: (1) shorter, natural translation; (2) wrap within the block; (3) step down one font size; never let text exceed the block or texture bounds or collide with a neighboring block.
 * Translate using the provided glossary first for consistency. Keep numbers, units and proper nouns consistent with it.
 * Never start a line with `，。、：；！？）》」】`; drop a trailing `。` if it causes an orphan line.
 
@@ -60,4 +61,5 @@ Wipe only the English glyph area (bbox + shadow + 1px margin), choosing per bloc
 * Output size == input size.
 * Changed-pixel count per block (`> 0` for every translated block, otherwise WARN).
 * Overflow WARN for any rendered line wider than its block width or extending past its block bottom.
+* Overlap WARN if any two rendered Chinese block rects intersect.
 * Text alpha of rendered Chinese vs. original (must match).
