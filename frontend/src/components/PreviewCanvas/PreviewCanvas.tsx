@@ -60,6 +60,7 @@ interface FloatingPaste {
   w: number;
   h: number;
   imageData: ImageData;
+  kind?: 'paste' | 'text';
 }
 
 interface Props {
@@ -524,6 +525,10 @@ export function PreviewCanvas({
   const [textShadowColor, setTextShadowColor] = useState('#3C1E2F');
   const [textShadowDir, setTextShadowDir] = useState<'bl' | 'br'>('bl');
   const [renderingText, setRenderingText] = useState(false);
+  const textInputRef = useRef<HTMLTextAreaElement>(null);
+  const pendingTextPosRef = useRef<{ x: number; y: number } | null>(null);
+  const textReqSeqRef = useRef(0);
+  const prevBrushToolRef = useRef<BrushSubTool>('pencil');
 
   useEffect(() => {
     if (tool !== 'brush') return;
@@ -741,8 +746,15 @@ export function PreviewCanvas({
     commitFloatingPasteToImageData(base, paste.imageData, paste.x, paste.y);
     ctx.putImageData(base, 0, 0);
     setFloatingPaste(null);
-    setSelection({ x: paste.x, y: paste.y, w: paste.w, h: paste.h });
-    setSelectionSource('edit');
+    if (paste.kind === 'text') {
+      setTextDraft('');
+      pendingTextPosRef.current = null;
+      setSelection(null);
+      setBrushHint('文字已落定写入画布（Ctrl+Z 可撤销）；输入新文字可继续添加');
+    } else {
+      setSelection({ x: paste.x, y: paste.y, w: paste.w, h: paste.h });
+      setSelectionSource('edit');
+    }
     setBrushDirty(true);
     syncDisplayCanvas(null);
   }, [pushUndoSnapshot, syncDisplayCanvas]);
@@ -979,6 +991,30 @@ export function PreviewCanvas({
     syncDisplayCanvas,
   ]);
 
+  // Live-update floating text layer whenever color, alpha, font, size, shadow, or text changes
+  useEffect(() => {
+    if (tool !== 'brush') return;
+    const fp = floatingPasteRef.current;
+    if (!fp || fp.kind !== 'text' || !textDraft.trim()) return;
+    const timer = window.setTimeout(() => {
+      void placeTextOnCanvas(fp.x, fp.y, true);
+    }, 120);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    tool,
+    brushColor,
+    brushAlpha,
+    textDraft,
+    textFont,
+    textSize,
+    textLineHeight,
+    textAlign,
+    textShadow,
+    textShadowColor,
+    textShadowDir,
+  ]);
+
   if (!texture) {
     return (
       <main className="flex flex-1 flex-col items-center justify-center bg-[#0f1117] text-slate-500">
@@ -997,6 +1033,15 @@ export function PreviewCanvas({
     return { x, y };
   };
 
+  const restoreToolAfterEyedropper = () => {
+    const prev = prevBrushToolRef.current;
+    if (prev === 'text' || prev === 'bucket' || prev === 'pencil') {
+      setBrushTool(prev);
+    } else {
+      setBrushTool('pencil');
+    }
+  };
+
   const samplePixelColor = (source: 'orig' | 'edit', x: number, y: number) => {
     if (source === 'edit' && rawCanvasRef.current) {
       const ctx = rawCanvasRef.current.getContext('2d', { willReadFrequently: true });
@@ -1006,7 +1051,7 @@ export function PreviewCanvas({
           const hex = rgbaToHex(px[0], px[1], px[2]);
           setBrushColor(hex);
           setBrushAlpha(px[3]);
-          setBrushTool('pencil');
+          restoreToolAfterEyedropper();
           setBrushHint(`已吸取真实像素 ${hex} (α=${px[3]}, ${Math.round((px[3] / 255) * 100)}%)`);
         } else {
           setBrushHint('该像素为全透明 (α=0)');
@@ -1026,7 +1071,7 @@ export function PreviewCanvas({
           const hex = rgbaToHex(px[0], px[1], px[2]);
           setBrushColor(hex);
           setBrushAlpha(px[3]);
-          setBrushTool('pencil');
+          restoreToolAfterEyedropper();
           setBrushHint(`已从原图吸取 ${hex} (α=${px[3]}, ${Math.round((px[3] / 255) * 100)}%)`);
         } else {
           setBrushHint('原图该像素为全透明 (α=0)');
@@ -1078,20 +1123,25 @@ export function PreviewCanvas({
   };
 
   const selectSubTool = (next: BrushSubTool) => {
-    if (floatingPasteRef.current && next !== 'select' && next !== 'text') {
+    if (next === 'eyedropper' && brushTool !== 'eyedropper') {
+      prevBrushToolRef.current = brushTool;
+    }
+    // Keep floating text/paste alive while temporarily picking a color with eyedropper
+    if (floatingPasteRef.current && next !== 'select' && next !== 'text' && next !== 'eyedropper') {
       commitFloatingPaste();
     }
     setBrushTool(next);
   };
 
-  const placeTextOnCanvas = async (targetX?: number, targetY?: number) => {
+  const placeTextOnCanvas = async (targetX?: number, targetY?: number, silent = false) => {
     if (!texture) return;
     if (!textDraft.trim()) {
-      setBrushHint('请先在下方文字输入框中输入要添加的中文');
+      if (!silent) setBrushHint('请先在下方文字输入框中输入要添加的中文');
       return;
     }
+    const seq = ++textReqSeqRef.current;
     setRenderingText(true);
-    setBrushHint('');
+    if (!silent) setBrushHint('');
     try {
       const blob = await api.renderText1Bit({
         text: textDraft,
@@ -1107,6 +1157,7 @@ export function PreviewCanvas({
         line_height: textLineHeight,
         align: textAlign,
       });
+      if (seq !== textReqSeqRef.current) return;
       const url = URL.createObjectURL(blob);
       try {
         const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -1115,6 +1166,7 @@ export function PreviewCanvas({
           el.onerror = () => reject(new Error('无法解码渲染的文字图片'));
           el.src = url;
         });
+        if (seq !== textReqSeqRef.current) return;
         const tmp = document.createElement('canvas');
         tmp.width = img.naturalWidth;
         tmp.height = img.naturalHeight;
@@ -1124,18 +1176,23 @@ export function PreviewCanvas({
         const imgData = tctx.getImageData(0, 0, tmp.width, tmp.height);
 
         const prev = floatingPasteRef.current;
+        const pendingPos = pendingTextPosRef.current;
         const rawX =
           targetX !== undefined
             ? targetX
             : prev
               ? prev.x
-              : Math.max(4, Math.floor((texture.width - imgData.width) / 2));
+              : pendingPos
+                ? pendingPos.x
+                : Math.max(4, Math.floor((texture.width - imgData.width) / 2));
         const rawY =
           targetY !== undefined
             ? targetY
             : prev
               ? prev.y
-              : Math.max(4, Math.floor((texture.height - imgData.height) / 2));
+              : pendingPos
+                ? pendingPos.y
+                : Math.max(4, Math.floor((texture.height - imgData.height) / 2));
         const clampedX = Math.max(0, Math.min(Math.max(0, texture.width - imgData.width), rawX));
         const clampedY = Math.max(0, Math.min(Math.max(0, texture.height - imgData.height), rawY));
 
@@ -1145,15 +1202,18 @@ export function PreviewCanvas({
           w: imgData.width,
           h: imgData.height,
           imageData: imgData,
+          kind: 'text',
         });
-        setBrushHint('拖动文字调整位置（方向键 1px 微调），改参数可点「更新文字」，回车或点外部落定');
+        if (!silent) {
+          setBrushHint('拖动文字定位（方向键 1px 微调），改色/字号实时预览，回车或点外部落定');
+        }
       } finally {
         URL.revokeObjectURL(url);
       }
     } catch (err) {
-      setBrushHint(`文字渲染失败：${(err as Error).message}`);
+      if (!silent) setBrushHint(`文字渲染失败：${(err as Error).message}`);
     } finally {
-      setRenderingText(false);
+      if (seq === textReqSeqRef.current) setRenderingText(false);
     }
   };
 
@@ -1168,7 +1228,13 @@ export function PreviewCanvas({
 
     const pt = getPixelCoords(e);
 
-    // If a floating paste is active, drag inside it or click outside to commit
+    // If eyedropper is active, sample color without disturbing any floating text/paste
+    if (brushTool === 'eyedropper') {
+      samplePixelColor('edit', pt.x, pt.y);
+      return;
+    }
+
+    // If a floating paste/text is active, drag inside it or click outside to commit
     const fp = floatingPasteRef.current;
     if (fp) {
       if (pt.x >= fp.x && pt.x < fp.x + fp.w && pt.y >= fp.y && pt.y < fp.y + fp.h) {
@@ -1179,12 +1245,13 @@ export function PreviewCanvas({
       if (brushTool === 'select' || brushTool === 'text') return;
     }
 
-    if (brushTool === 'eyedropper') {
-      samplePixelColor('edit', pt.x, pt.y);
-      return;
-    }
-
     if (brushTool === 'text') {
+      if (!textDraft.trim()) {
+        pendingTextPosRef.current = pt;
+        textInputRef.current?.focus();
+        setBrushHint(`已标记落字点 (${pt.x}, ${pt.y})，请在上方输入文字后按 Enter`);
+        return;
+      }
       void placeTextOnCanvas(pt.x, pt.y);
       return;
     }
@@ -2042,6 +2109,7 @@ export function PreviewCanvas({
           <div className="flex min-w-[220px] flex-1 items-center gap-1.5">
             <Type className="h-3.5 w-3.5 shrink-0 text-violet-300" />
             <textarea
+              ref={textInputRef}
               rows={1}
               value={textDraft}
               onChange={(e) => setTextDraft(e.target.value)}
