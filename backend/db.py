@@ -78,6 +78,31 @@ CREATE TABLE IF NOT EXISTS texture_versions (
     created_at REAL NOT NULL,
     FOREIGN KEY (texture_id) REFERENCES texture_items(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS texture_chat_messages (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    texture_id TEXT NOT NULL,
+    role TEXT NOT NULL,               -- 'user' | 'assistant'
+    mode TEXT NOT NULL,               -- 'generate' | 'refine'
+    text TEXT NOT NULL DEFAULT '',
+    annotations_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'done',
+    elapsed_sec REAL,
+    thinking TEXT NOT NULL DEFAULT '',
+    stdout TEXT NOT NULL DEFAULT '',
+    stderr TEXT NOT NULL DEFAULT '',
+    retried INTEGER NOT NULL DEFAULT 0,
+    version_num INTEGER,
+    version_id TEXT,
+    changed_pixels INTEGER,
+    audit_issues_json TEXT NOT NULL DEFAULT '[]',
+    created_at REAL NOT NULL,
+    FOREIGN KEY (texture_id) REFERENCES texture_items(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_tex
+    ON texture_chat_messages (project_id, texture_id, created_at);
 """
 
 

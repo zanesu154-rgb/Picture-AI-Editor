@@ -97,6 +97,25 @@ export interface AgentTurnResult {
   detail?: string;
 }
 
+export interface ChatMessageRecord {
+  id: string;
+  role: 'user' | 'assistant';
+  mode: 'generate' | 'refine';
+  text: string;
+  annotations?: AnnotationBox[];
+  status?: 'pending' | 'done' | 'error';
+  elapsed_sec?: number | null;
+  thinking?: string;
+  stdout?: string;
+  stderr?: string;
+  retried?: boolean;
+  version_num?: number | null;
+  version_id?: string | null;
+  changed_pixels?: number | null;
+  audit_issues?: string[];
+  started_at?: number;
+}
+
 export interface ProjectSummary {
   id: string;
   name: string;
@@ -544,4 +563,16 @@ export const api = {
       `/api/projects/${projectId}/textures/${textureId}/rollback/${versionId}`,
       { method: 'POST' }
     ),
+  listChat: (projectId: string, textureId: string) =>
+    req<ChatMessageRecord[]>(`/api/projects/${projectId}/textures/${textureId}/chat`),
+  saveChatMessage: (projectId: string, textureId: string, msg: ChatMessageRecord) =>
+    req<{ ok: boolean; id: string }>(`/api/projects/${projectId}/textures/${textureId}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(msg),
+    }),
+  clearChat: (projectId: string, textureId: string) =>
+    req<{ ok: boolean }>(`/api/projects/${projectId}/textures/${textureId}/chat`, {
+      method: 'DELETE',
+    }),
 };

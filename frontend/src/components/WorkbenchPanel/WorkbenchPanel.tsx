@@ -24,12 +24,15 @@ import {
 import {
   AgentTurnResult,
   AnnotationBox,
+  api,
   ApiProfile,
+  ChatMessageRecord,
   TextureItem,
   TextureVersion,
 } from '../../api/client';
 
 interface Props {
+  projectId: string;
   texture: TextureItem | null;
   profiles: ApiProfile[];
   selectedProfileId: string;
@@ -66,6 +69,48 @@ interface ChatMessage {
   versionId?: string;
   changedPixels?: number;
   auditIssues?: string[];
+}
+
+function recordToChatMessage(r: ChatMessageRecord): ChatMessage {
+  return {
+    id: r.id,
+    role: r.role,
+    mode: r.mode,
+    text: r.text || '',
+    annotations: r.annotations && r.annotations.length > 0 ? r.annotations : undefined,
+    status: r.status || 'done',
+    startedAt: r.started_at ? r.started_at * 1000 : Date.now(),
+    elapsedSec: r.elapsed_sec ?? undefined,
+    thinking: r.thinking || undefined,
+    stdout: r.stdout || undefined,
+    stderr: r.stderr || undefined,
+    retried: r.retried || false,
+    versionNum: r.version_num ?? undefined,
+    versionId: r.version_id ?? undefined,
+    changedPixels: r.changed_pixels ?? undefined,
+    auditIssues: r.audit_issues || [],
+  };
+}
+
+function chatMessageToRecord(m: ChatMessage): ChatMessageRecord {
+  return {
+    id: m.id,
+    role: m.role,
+    mode: m.mode,
+    text: m.text,
+    annotations: m.annotations || [],
+    status: m.status || 'done',
+    elapsed_sec: m.elapsedSec ?? null,
+    thinking: m.thinking || '',
+    stdout: m.stdout || '',
+    stderr: m.stderr || '',
+    retried: Boolean(m.retried),
+    version_num: m.versionNum ?? null,
+    version_id: m.versionId ?? null,
+    changed_pixels: m.changedPixels ?? null,
+    audit_issues: m.auditIssues || [],
+    started_at: m.startedAt / 1000,
+  };
 }
 
 function ThinkingAccordion({
@@ -166,6 +211,7 @@ function ThinkingAccordion({
 }
 
 export function WorkbenchPanel({
+  projectId,
   texture,
   profiles,
   selectedProfileId,
@@ -188,6 +234,7 @@ export function WorkbenchPanel({
   const [inputText, setInputText] = useState('');
   const [forceGenerate, setForceGenerate] = useState(false);
   const [chatByTexId, setChatByTexId] = useState<Record<string, ChatMessage[]>>({});
+  const loadedTexIdsRef = useRef<Set<string>>(new Set());
   const [liveElapsed, setLiveElapsed] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -195,10 +242,30 @@ export function WorkbenchPanel({
   const effectiveMode: 'generate' | 'refine' =
     activeVersion && !forceGenerate ? 'refine' : 'generate';
 
-  // Reset forceGenerate when switching textures
+  // Reset forceGenerate & load persisted chat history when switching textures
   useEffect(() => {
     setForceGenerate(false);
-  }, [texture?.id]);
+    if (!projectId || !texture?.id) return;
+    const key = `${projectId}:${texture.id}`;
+    if (loadedTexIdsRef.current.has(key)) return;
+    loadedTexIdsRef.current.add(key);
+    let cancelled = false;
+    api
+      .listChat(projectId, texture.id)
+      .then((rows) => {
+        if (cancelled || rows.length === 0) return;
+        setChatByTexId((prev) => {
+          if (prev[texture.id] && prev[texture.id].length > 0) return prev;
+          return { ...prev, [texture.id]: rows.map(recordToChatMessage) };
+        });
+      })
+      .catch(() => {
+        loadedTexIdsRef.current.delete(key);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, texture?.id]);
 
   // Live timer while an assistant message is pending
   useEffect(() => {
@@ -261,24 +328,27 @@ export function WorkbenchPanel({
         ? `请按以上 ${attachedAnns?.length || 0} 条画布批注便签返修`
         : '请完整汉化当前贴图中的所有英文文本');
 
+    const userMsg: ChatMessage = {
+      id: userMsgId,
+      role: 'user',
+      mode,
+      text: displayUserText,
+      annotations: attachedAnns,
+      startedAt,
+    };
+
     appendMessages([
-      {
-        id: userMsgId,
-        role: 'user',
-        mode,
-        text: displayUserText,
-        annotations: attachedAnns,
-        startedAt,
-      },
+      userMsg,
       {
         id: assistantMsgId,
         role: 'assistant',
         mode,
         text: '',
         status: 'pending',
-        startedAt,
+        startedAt: startedAt + 1,
       },
     ]);
+    void api.saveChatMessage(projectId, texId, chatMessageToRecord(userMsg)).catch(() => {});
 
     if (overrideText === undefined) {
       setInputText('');
@@ -290,8 +360,12 @@ export function WorkbenchPanel({
     const elapsedSec = (Date.now() - startedAt) / 1000;
 
     if (!res.ok) {
-      updateMessage(assistantMsgId, {
+      const errMsg: ChatMessage = {
+        id: assistantMsgId,
+        role: 'assistant',
+        mode,
         status: 'error',
+        startedAt: startedAt + 1,
         elapsedSec,
         thinking: res.thinking || '',
         stdout: res.stdout || '',
@@ -301,7 +375,9 @@ export function WorkbenchPanel({
           res.reply_text ||
           res.detail ||
           '本次生成的 Python 脚本执行出错，你可以切换到「Python 脚本」面板查看报错并手动运行，或继续发送指令让我修复。',
-      });
+      };
+      updateMessage(assistantMsgId, errMsg);
+      void api.saveChatMessage(projectId, texId, chatMessageToRecord(errMsg)).catch(() => {});
       return;
     }
 
@@ -316,8 +392,12 @@ export function WorkbenchPanel({
             changedPx !== undefined ? `（共改动 ${changedPx.toLocaleString()} 个像素）` : ''
           }`;
 
-    updateMessage(assistantMsgId, {
+    const doneMsg: ChatMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      mode,
       status: 'done',
+      startedAt: startedAt + 1,
       elapsedSec,
       thinking: res.thinking || '',
       stdout: res.stdout || '',
@@ -328,7 +408,9 @@ export function WorkbenchPanel({
       changedPixels: changedPx,
       auditIssues: res.version?.audit_issues || [],
       text: res.reply_text || fallbackSummary,
-    });
+    };
+    updateMessage(assistantMsgId, doneMsg);
+    void api.saveChatMessage(projectId, texId, chatMessageToRecord(doneMsg)).catch(() => {});
     setForceGenerate(false);
   };
 
@@ -387,7 +469,10 @@ export function WorkbenchPanel({
             </select>
             {messages.length > 0 && (
               <button
-                onClick={() => setChatByTexId((prev) => ({ ...prev, [texId]: [] }))}
+                onClick={() => {
+                  setChatByTexId((prev) => ({ ...prev, [texId]: [] }));
+                  void api.clearChat(projectId, texId).catch(() => {});
+                }}
                 disabled={busy}
                 title="清空当前贴图对话记录"
                 className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-slate-200 disabled:opacity-30"

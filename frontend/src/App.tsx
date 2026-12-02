@@ -468,6 +468,7 @@ export default function App() {
             onSavePixelEdit={handleSavePixelEdit}
           />
           <WorkbenchPanel
+            projectId={project.id}
             texture={selectedTexture}
             profiles={profiles}
             selectedProfileId={selectedProfileId}

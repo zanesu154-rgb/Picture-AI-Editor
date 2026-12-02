@@ -552,3 +552,120 @@ async def save_pixel_edit(
     )
     return {"ok": True, "version": version, "diff_stats": diff_stats}
 
+
+class ChatMessageBody(BaseModel):
+    id: str = Field(..., min_length=1, max_length=120)
+    role: str = Field(..., pattern="^(user|assistant)$")
+    mode: str = Field("generate", pattern="^(generate|refine)$")
+    text: str = ""
+    annotations: list[dict[str, Any]] = Field(default_factory=list)
+    status: str = "done"
+    elapsed_sec: float | None = None
+    thinking: str = ""
+    stdout: str = ""
+    stderr: str = ""
+    retried: bool = False
+    version_num: int | None = None
+    version_id: str | None = None
+    changed_pixels: int | None = None
+    audit_issues: list[str] = Field(default_factory=list)
+    started_at: float | None = None
+
+
+def _serialize_chat_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "role": row["role"],
+        "mode": row["mode"],
+        "text": row["text"],
+        "annotations": parse_json_col(row.get("annotations_json"), []),
+        "status": row["status"],
+        "elapsed_sec": row["elapsed_sec"],
+        "thinking": row["thinking"],
+        "stdout": row["stdout"],
+        "stderr": row["stderr"],
+        "retried": bool(row["retried"]),
+        "version_num": row["version_num"],
+        "version_id": row["version_id"],
+        "changed_pixels": row["changed_pixels"],
+        "audit_issues": parse_json_col(row.get("audit_issues_json"), []),
+        "started_at": row["created_at"],
+    }
+
+
+@router.get("/chat")
+def list_chat_messages(project_id: str, texture_id: str):
+    _load_project_and_texture(project_id, texture_id)
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM texture_chat_messages
+            WHERE project_id = ? AND texture_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (project_id, texture_id),
+        ).fetchall()
+    return [_serialize_chat_row(dict(r)) for r in rows]
+
+
+@router.post("/chat")
+def save_chat_message(project_id: str, texture_id: str, body: ChatMessageBody):
+    _load_project_and_texture(project_id, texture_id)
+    ts = float(body.started_at) if body.started_at is not None else now_ts()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO texture_chat_messages (
+                id, project_id, texture_id, role, mode, text, annotations_json,
+                status, elapsed_sec, thinking, stdout, stderr, retried,
+                version_num, version_id, changed_pixels, audit_issues_json, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                text = excluded.text,
+                annotations_json = excluded.annotations_json,
+                status = excluded.status,
+                elapsed_sec = excluded.elapsed_sec,
+                thinking = excluded.thinking,
+                stdout = excluded.stdout,
+                stderr = excluded.stderr,
+                retried = excluded.retried,
+                version_num = excluded.version_num,
+                version_id = excluded.version_id,
+                changed_pixels = excluded.changed_pixels,
+                audit_issues_json = excluded.audit_issues_json
+            """,
+            (
+                body.id,
+                project_id,
+                texture_id,
+                body.role,
+                body.mode,
+                body.text,
+                json.dumps(body.annotations, ensure_ascii=False),
+                body.status,
+                body.elapsed_sec,
+                body.thinking,
+                body.stdout,
+                body.stderr,
+                1 if body.retried else 0,
+                body.version_num,
+                body.version_id,
+                body.changed_pixels,
+                json.dumps(body.audit_issues, ensure_ascii=False),
+                ts,
+            ),
+        )
+    return {"ok": True, "id": body.id}
+
+
+@router.delete("/chat")
+def clear_chat_messages(project_id: str, texture_id: str):
+    _load_project_and_texture(project_id, texture_id)
+    with get_conn() as conn:
+        conn.execute(
+            "DELETE FROM texture_chat_messages WHERE project_id = ? AND texture_id = ?",
+            (project_id, texture_id),
+        )
+    return {"ok": True}
+

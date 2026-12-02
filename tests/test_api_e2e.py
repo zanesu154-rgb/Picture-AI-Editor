@@ -90,6 +90,25 @@ save_image(out_img, os.environ["OUTPUT_PNG"])
             assert pe.status_code == 200, pe.text
             assert pe.json()["version"]["mode"] == "pixel_edit"
 
+            # 6c. Verify persistent Agent chat history (POST / GET / DELETE)
+            msg_payload = {
+                "id": "u_test_1",
+                "role": "user",
+                "mode": "generate",
+                "text": "请完整汉化当前贴图",
+                "annotations": [{"id": "a1", "x": 4, "y": 4, "w": 20, "h": 12, "comment": "微调"}],
+                "status": "done",
+                "started_at": 1700000000.0,
+            }
+            c_post = client.post(f"/api/projects/{pid}/textures/{tid}/chat", json=msg_payload)
+            assert c_post.status_code == 200, c_post.text
+            c_list = client.get(f"/api/projects/{pid}/textures/{tid}/chat")
+            assert c_list.status_code == 200
+            rows = c_list.json()
+            assert len(rows) == 1 and rows[0]["id"] == "u_test_1" and rows[0]["annotations"][0]["comment"] == "微调"
+            assert client.delete(f"/api/projects/{pid}/textures/{tid}/chat").status_code == 200
+            assert client.get(f"/api/projects/{pid}/textures/{tid}/chat").json() == []
+
             # 7. Verify export endpoint (.mcaddon & override .mcpack)
             exp = client.get(f"/api/projects/{pid}/export?mode=override_mcpack")
             assert exp.status_code == 200
@@ -97,3 +116,37 @@ save_image(out_img, os.environ["OUTPUT_PNG"])
         finally:
             # Clean up test project
             client.delete(f"/api/projects/{pid}")
+
+
+def test_unclosed_code_fence_and_prose_extraction():
+    from backend.ai.script_runner import extract_python_code
+    from backend.routers.workbench import _extract_prose_reply
+
+    unclosed = "已为你编写脚本：\n\n```python\nimport os\nprint('ok')\n"
+    code = extract_python_code(unclosed)
+    assert not code.startswith("```")
+    assert "import os" in code
+    assert _extract_prose_reply(unclosed) == "已为你编写脚本："
+
+
+def test_render_text_1bit_exact_alpha():
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/fonts/render-text",
+            json={
+                "text": "测试123",
+                "size": 10,
+                "color": "#FFEB9F",
+                "alpha": 90,
+                "shadow": True,
+                "shadow_color": "#3C1E2F",
+                "shadow_alpha": 90,
+            },
+        )
+        # If no font is installed in a clean test env, 400 is expected; otherwise verify exact PNG alpha=90
+        if r.status_code == 200:
+            im = Image.open(io.BytesIO(r.content)).convert("RGBA")
+            alphas = {px[3] for px in im.getdata() if px[3] > 0}
+            assert alphas == {90}, f"Expected exact 1-bit alpha 90, got {alphas}"
+        else:
+            assert r.status_code == 400
