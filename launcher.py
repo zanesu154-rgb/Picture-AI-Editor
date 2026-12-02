@@ -38,16 +38,54 @@ def _run_bundled_script(script_path: str) -> None:
     runpy.run_path(script_path, run_name="__main__")
 
 
+def _is_port_in_use(port: int) -> bool:
+    """Check whether another process is already listening on 127.0.0.1:<port>."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.2)
+        if s.connect_ex(("127.0.0.1", port)) == 0:
+            return True
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", port))
+    except OSError:
+        return True
+    return False
+
+
+def _pick_free_port(preferred: int) -> int:
+    for p in range(preferred, preferred + 50):
+        if not _is_port_in_use(p):
+            return p
+    return preferred
+
+
 def _detect_lan_ip() -> str | None:
+    """Find the best LAN IPv4 address for mobile access, preferring 192.168.x.x / 10.x.x.x over WSL/Docker 172.x."""
+    candidates: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                if ip not in candidates:
+                    candidates.append(ip)
+    except Exception:
+        pass
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("8.8.8.8", 80))
             ip = s.getsockname()[0]
-            if ip and not ip.startswith("127."):
-                return ip
+            if ip and not ip.startswith("127.") and ip not in candidates:
+                candidates.append(ip)
     except Exception:
         pass
-    return None
+    if not candidates:
+        return None
+    # Prefer home/office Wi-Fi ranges over virtual 172.16-31.x.x (WSL / Docker / Hyper-V)
+    for prefix in ("192.168.", "10."):
+        for ip in candidates:
+            if ip.startswith(prefix):
+                return ip
+    return candidates[0]
 
 
 def main() -> None:
@@ -72,15 +110,18 @@ def main() -> None:
     import uvicorn
     from backend.main import app
 
-    local_url = f"http://127.0.0.1:{args.port}"
+    port = _pick_free_port(args.port)
+    local_url = f"http://127.0.0.1:{port}"
     lan_ip = _detect_lan_ip() if args.host in ("0.0.0.0", "::") else None
 
     print("=" * 62)
     print("  Picture-AI-Editor — MCBE 图鉴与 UI 贴图 AI 汉化工作台")
     print("=" * 62)
+    if port != args.port:
+        print(f"  [提示] 端口 {args.port} 已被其他程序占用，已自动切换至端口 {port}")
     print(f"  本机访问：{local_url}")
     if lan_ip:
-        print(f"  手机/局域网访问（同一 Wi-Fi）：http://{lan_ip}:{args.port}")
+        print(f"  手机/局域网访问（同一 Wi-Fi）：http://{lan_ip}:{port}")
     print("  关闭此窗口即可停止服务。")
     print("=" * 62)
 
@@ -94,7 +135,7 @@ def main() -> None:
 
         threading.Thread(target=_open, daemon=True).start()
 
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(app, host=args.host, port=port, log_level="info")
 
 
 if __name__ == "__main__":
