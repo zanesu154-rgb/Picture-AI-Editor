@@ -316,3 +316,163 @@ export function commitFloatingPasteToImageData(
     }
   }
 }
+
+/**
+ * Seamlessly erase text inside `rect` by reconstructing the background from the
+ * surrounding clean border ring:
+ * - Mostly transparent ring -> clear to (0,0,0,0)
+ * - Opaque/semi-transparent ring -> bilinear border interpolation blended with
+ *   local border grain so parchment/gradient backgrounds have zero flat patches
+ *   and zero icon smearing.
+ */
+export function smartEraseSelection(
+  imgData: ImageData,
+  rect: { x: number; y: number; w: number; h: number }
+): 'transparent' | 'inpaint' {
+  const { width, height, data } = imgData;
+  const x0 = Math.max(0, Math.min(width - 1, rect.x));
+  const y0 = Math.max(0, Math.min(height - 1, rect.y));
+  const x1 = Math.max(x0 + 1, Math.min(width, rect.x + rect.w));
+  const y1 = Math.max(y0 + 1, Math.min(height, rect.y + rect.h));
+
+  // Sample a 2px ring outside the selection to determine background mode & fallback median
+  const ringR: number[] = [];
+  const ringG: number[] = [];
+  const ringB: number[] = [];
+  const ringA: number[] = [];
+  let ringTotal = 0;
+  let ringTransparent = 0;
+
+  const sampleRingPx = (px: number, py: number) => {
+    if (px < 0 || px >= width || py < 0 || py >= height) return;
+    ringTotal++;
+    const idx = (py * width + px) * 4;
+    const a = data[idx + 3];
+    if (a === 0) {
+      ringTransparent++;
+    } else {
+      ringR.push(data[idx]);
+      ringG.push(data[idx + 1]);
+      ringB.push(data[idx + 2]);
+      ringA.push(a);
+    }
+  };
+
+  for (let x = x0 - 2; x < x1 + 2; x++) {
+    sampleRingPx(x, y0 - 1);
+    sampleRingPx(x, y0 - 2);
+    sampleRingPx(x, y1);
+    sampleRingPx(x, y1 + 1);
+  }
+  for (let y = y0; y < y1; y++) {
+    sampleRingPx(x0 - 1, y);
+    sampleRingPx(x0 - 2, y);
+    sampleRingPx(x1, y);
+    sampleRingPx(x1 + 1, y);
+  }
+
+  // Case 1: Transparent overlay texture
+  if (ringTotal === 0 || ringTransparent / ringTotal >= 0.55 || ringR.length === 0) {
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const idx = (y * width + x) * 4;
+        data[idx] = 0;
+        data[idx + 1] = 0;
+        data[idx + 2] = 0;
+        data[idx + 3] = 0;
+      }
+    }
+    return 'transparent';
+  }
+
+  // Compute median RGBA of non-transparent border pixels (robust against stray ink pixels)
+  const medianOf = (arr: number[]) => {
+    const s = arr.slice().sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+  };
+  const medR = medianOf(ringR);
+  const medG = medianOf(ringG);
+  const medB = medianOf(ringB);
+  const medA = medianOf(ringA);
+
+  // Helper: fetch a border pixel if it's close enough to background (ignore stray text/outline on edge)
+  const getBorderColor = (px: number, py: number): [number, number, number, number] | null => {
+    if (px < 0 || px >= width || py < 0 || py >= height) return null;
+    const idx = (py * width + px) * 4;
+    const a = data[idx + 3];
+    if (a === 0) return null;
+    const diff =
+      Math.abs(data[idx] - medR) +
+      Math.abs(data[idx + 1] - medG) +
+      Math.abs(data[idx + 2] - medB);
+    if (diff > 90) return null;
+    return [data[idx], data[idx + 1], data[idx + 2], a];
+  };
+
+  // Pre-collect clean border samples for subtle natural parchment texture grain
+  const cleanSamples: [number, number, number, number][] = [];
+  for (let i = 0; i < ringR.length; i++) {
+    const diff = Math.abs(ringR[i] - medR) + Math.abs(ringG[i] - medG) + Math.abs(ringB[i] - medB);
+    if (diff <= 60) {
+      cleanSamples.push([ringR[i], ringG[i], ringB[i], ringA[i]]);
+    }
+  }
+
+  // Case 2: Inverse-distance weighted interpolation from the 4 nearest clean border pixels
+  for (let y = y0; y < y1; y++) {
+    const dt = y - (y0 - 1);
+    const db = y1 - y;
+    const leftC = getBorderColor(x0 - 1, y) || getBorderColor(x0 - 2, y);
+    const rightC = getBorderColor(x1, y) || getBorderColor(x1 + 1, y);
+
+    for (let x = x0; x < x1; x++) {
+      const dl = x - (x0 - 1);
+      const dr = x1 - x;
+      const topC = getBorderColor(x, y0 - 1) || getBorderColor(x, y0 - 2);
+      const botC = getBorderColor(x, y1) || getBorderColor(x, y1 + 1);
+
+      let wSum = 0;
+      let rSum = 0;
+      let gSum = 0;
+      let bSum = 0;
+      let aSum = 0;
+
+      const add = (c: [number, number, number, number] | null, dist: number) => {
+        if (!c) return;
+        const w = 1 / Math.max(1, dist);
+        wSum += w;
+        rSum += c[0] * w;
+        gSum += c[1] * w;
+        bSum += c[2] * w;
+        aSum += c[3] * w;
+      };
+
+      add(leftC, dl);
+      add(rightC, dr);
+      add(topC, dt);
+      add(botC, db);
+
+      let outR = wSum > 0 ? rSum / wSum : medR;
+      let outG = wSum > 0 ? gSum / wSum : medG;
+      let outB = wSum > 0 ? bSum / wSum : medB;
+      let outA = wSum > 0 ? aSum / wSum : medA;
+
+      // Blend a tiny deterministic local grain from clean border samples so textured parchment looks natural
+      if (cleanSamples.length > 0) {
+        const hash = ((x * 73856093) ^ (y * 19349663)) >>> 0;
+        const grain = cleanSamples[hash % cleanSamples.length];
+        outR = outR * 0.78 + grain[0] * 0.22;
+        outG = outG * 0.78 + grain[1] * 0.22;
+        outB = outB * 0.78 + grain[2] * 0.22;
+        outA = outA * 0.85 + grain[3] * 0.15;
+      }
+
+      const idx = (y * width + x) * 4;
+      data[idx] = Math.max(0, Math.min(255, Math.round(outR)));
+      data[idx + 1] = Math.max(0, Math.min(255, Math.round(outG)));
+      data[idx + 2] = Math.max(0, Math.min(255, Math.round(outB)));
+      data[idx + 3] = Math.max(0, Math.min(255, Math.round(outA)));
+    }
+  }
+  return 'inpaint';
+}

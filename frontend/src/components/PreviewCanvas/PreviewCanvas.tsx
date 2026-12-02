@@ -21,6 +21,7 @@ import {
   RotateCcw,
   Save,
   Scissors,
+  Sparkles,
   SquareDashed,
   Sun,
   Trash2,
@@ -39,6 +40,7 @@ import {
   commitFloatingPasteToImageData,
   floodFillImageData,
   renderSourceWithExposure,
+  smartEraseSelection,
   stampExactRgba,
 } from '../../utils/pixelExposure';
 import { BedrockModel3D } from '../Model3D/BedrockModel3D';
@@ -890,6 +892,35 @@ export function PreviewCanvas({
     syncDisplayCanvas();
   }, [selection, selectionSource, pushUndoSnapshot, syncDisplayCanvas]);
 
+  const handleSmartEraseSelection = useCallback(() => {
+    if (floatingPasteRef.current) {
+      commitFloatingPaste();
+    }
+    if (!selection) {
+      setBrushTool('select');
+      setBrushHint('请先用「选区」在右侧画布框住要擦除的英文，再点「智能擦除」自动补底纹');
+      return;
+    }
+    if (selectionSource === 'orig') {
+      setBrushHint('请在右侧绿色边框的「可绘制画布」上框选要擦除的英文');
+      return;
+    }
+    const raw = rawCanvasRef.current;
+    const ctx = raw?.getContext('2d', { willReadFrequently: true });
+    if (!raw || !ctx) return;
+    pushUndoSnapshot();
+    const imgData = ctx.getImageData(0, 0, raw.width, raw.height);
+    const mode = smartEraseSelection(imgData, selection);
+    ctx.putImageData(imgData, 0, 0);
+    setBrushDirty(true);
+    syncDisplayCanvas();
+    setBrushHint(
+      mode === 'transparent'
+        ? `已清空 ${selection.w}×${selection.h} 透明区域（Ctrl+Z 可撤销）`
+        : `已智能擦除 ${selection.w}×${selection.h} 并自动补齐周围底纹（Ctrl+Z 可撤销）`
+    );
+  }, [selection, selectionSource, commitFloatingPaste, pushUndoSnapshot, syncDisplayCanvas]);
+
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1015,6 +1046,16 @@ export function PreviewCanvas({
     textShadowColor,
     textShadowDir,
   ]);
+
+  // Attach non-passive wheel listener on viewportRef to avoid passive preventDefault console errors
+  const zoomWheelHandlerRef = useRef<(e: WheelEvent) => void>(() => {});
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const listener = (e: WheelEvent) => zoomWheelHandlerRef.current(e);
+    vp.addEventListener('wheel', listener, { passive: false });
+    return () => vp.removeEventListener('wheel', listener);
+  }, [texture?.id, viewMode]);
 
   if (!texture) {
     return (
@@ -1369,7 +1410,7 @@ export function PreviewCanvas({
     setZoom(clamped);
   };
 
-  const handleViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+  zoomWheelHandlerRef.current = (e: WheelEvent) => {
     if (viewMode === 'uv_cards') return;
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
@@ -2018,6 +2059,13 @@ export function PreviewCanvas({
               >
                 <ClipboardPaste className="h-3 w-3" /> 粘贴
               </button>
+              <button
+                onClick={handleSmartEraseSelection}
+                title="智能擦除选区：自动识别透明底/纯色/羊皮纸纹理，无缝擦除英文并补齐底纹（无需调用 AI）"
+                className="flex items-center gap-1 rounded bg-amber-500/20 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/35"
+              >
+                <Sparkles className="h-3 w-3" /> 智能擦除
+              </button>
               {floatingPaste && (
                 <>
                   <button
@@ -2411,7 +2459,6 @@ export function PreviewCanvas({
       ) : (
         <div
           ref={viewportRef}
-          onWheel={handleViewportWheel}
           onMouseDown={handleViewportMouseDown}
           onMouseMove={handleViewportMouseMove}
           onMouseUp={handleViewportMouseUp}
