@@ -80,9 +80,15 @@ def execute_localization_script(
     env["PYTHONPATH"] = os.pathsep.join(py_paths)
     env["PYTHONIOENCODING"] = "utf-8"
 
+    cmd = (
+        [sys.executable, "--exec-script", str(script_path.resolve())]
+        if getattr(sys, "frozen", False)
+        else [sys.executable, str(script_path.resolve())]
+    )
+
     try:
         proc = subprocess.run(
-            [sys.executable, str(script_path.resolve())],
+            cmd,
             cwd=str(script_path.parent.resolve()),
             env=env,
             capture_output=True,

@@ -2,10 +2,13 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   BookText,
   Download,
+  FolderOpen,
   FolderPlus,
   Gamepad2,
+  Image as ImageIcon,
   KeyRound,
   Package,
+  Sparkles,
   Trash2,
   Type,
 } from 'lucide-react';
@@ -42,6 +45,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [visionTriageBusy, setVisionTriageBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [mobilePane, setMobilePane] = useState<'sidebar' | 'canvas' | 'agent'>('canvas');
 
   // Modals
   const [showSettings, setShowSettings] = useState(false);
@@ -263,27 +267,27 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#0f1117] text-slate-100">
+    <div className="flex h-[100dvh] flex-col overflow-hidden bg-[#0f1117] text-slate-100">
       {/* Top Header */}
-      <header className="flex h-12 shrink-0 items-center justify-between border-b border-slate-800 bg-[#141722] px-4">
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#141722] px-2.5 py-1.5 lg:h-12 lg:flex-nowrap lg:px-4 lg:py-0">
+        <div className="flex min-w-0 items-center gap-2 lg:gap-3">
+          <div className="flex shrink-0 items-center gap-2">
             <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500/20 text-amber-400">
               <Package className="h-4 w-4" />
             </div>
-            <span className="text-sm font-bold tracking-tight text-slate-100">
+            <span className="hidden text-sm font-bold tracking-tight text-slate-100 xl:inline">
               MCBE 图鉴与 UI 贴图 AI 汉化工作台
             </span>
           </div>
 
-          <div className="h-4 w-px bg-slate-800" />
+          <div className="hidden h-4 w-px bg-slate-800 xl:block" />
 
           {/* Project selector */}
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
             <select
               value={project?.id || ''}
               onChange={(e) => e.target.value && openProject(e.target.value)}
-              className="max-w-[220px] rounded-md border border-slate-700 bg-[#0d1017] px-2.5 py-1 text-xs text-slate-200 outline-none focus:border-amber-500"
+              className="max-w-[140px] rounded-md border border-slate-700 bg-[#0d1017] px-2 py-1 text-xs text-slate-200 outline-none focus:border-amber-500 sm:max-w-[220px]"
             >
               {projects.length === 0 && <option value="">暂无项目 — 请导入附加包</option>}
               {projects.map((p) => (
@@ -294,9 +298,11 @@ export default function App() {
             </select>
             <button
               onClick={() => setShowImport(true)}
-              className="flex items-center gap-1 rounded-md bg-amber-500 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+              title="导入附加包"
+              className="flex shrink-0 items-center gap-1 rounded-md bg-amber-500 px-2 py-1 text-xs font-semibold text-slate-950 hover:bg-amber-400 sm:px-2.5"
             >
-              <FolderPlus className="h-3.5 w-3.5" /> 导入附加包
+              <FolderPlus className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">导入附加包</span>
             </button>
             {project && (
               <button
@@ -311,18 +317,18 @@ export default function App() {
         </div>
 
         {/* Right actions */}
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5 text-xs lg:gap-2">
           {project && interactiveItems.length === 0 && (
             <button
               onClick={() => {
                 setActiveSimItem(null);
                 setShowSimulator(true);
               }}
-              className="flex items-center gap-1.5 rounded-md border border-purple-500/40 bg-purple-500/10 px-2.5 py-1 font-medium text-purple-300 hover:bg-purple-500/25"
+              className="flex items-center gap-1 rounded-md border border-purple-500/40 bg-purple-500/10 px-2 py-1 font-medium text-purple-300 hover:bg-purple-500/25 sm:px-2.5"
               title="打开游戏内交互模拟器"
             >
               <Gamepad2 className="h-3.5 w-3.5 text-purple-300" />
-              游戏内交互模拟
+              <span className="hidden sm:inline">游戏内交互模拟</span>
             </button>
           )}
           {project && interactiveItems.length === 1 && (
@@ -331,7 +337,7 @@ export default function App() {
                 setActiveSimItem(interactiveItems[0]);
                 setShowSimulator(true);
               }}
-              className="flex items-center gap-1.5 rounded-md border border-purple-500/60 bg-purple-500/20 px-2.5 py-1 font-medium text-purple-200 hover:bg-purple-500/30"
+              className="flex items-center gap-1.5 rounded-md border border-purple-500/60 bg-purple-500/20 px-2 py-1 font-medium text-purple-200 hover:bg-purple-500/30 sm:px-2.5"
               title={`触发物品 ${interactiveItems[0].identifier} 打开游戏内画面`}
             >
               {interactiveItems[0].icon_texture_id ? (
@@ -343,17 +349,18 @@ export default function App() {
               ) : (
                 <Gamepad2 className="h-3.5 w-3.5 text-purple-300" />
               )}
-              使用「{interactiveItems[0].display_name}」
+              <span className="hidden sm:inline">使用「{interactiveItems[0].display_name}」</span>
             </button>
           )}
           {project && interactiveItems.length > 1 && (
             <div className="relative">
               <button
                 onClick={() => setShowSimMenu((v) => !v)}
-                className="flex items-center gap-1.5 rounded-md border border-purple-500/60 bg-purple-500/20 px-2.5 py-1 font-medium text-purple-200 hover:bg-purple-500/30"
+                className="flex items-center gap-1 rounded-md border border-purple-500/60 bg-purple-500/20 px-2 py-1 font-medium text-purple-200 hover:bg-purple-500/30 sm:px-2.5"
               >
                 <Gamepad2 className="h-3.5 w-3.5 text-purple-300" />
-                触发图鉴物品 ({interactiveItems.length}) ▾
+                <span className="hidden sm:inline">触发图鉴物品 ({interactiveItems.length}) ▾</span>
+                <span className="sm:hidden">({interactiveItems.length})▾</span>
               </button>
               {showSimMenu && (
                 <div
@@ -391,30 +398,38 @@ export default function App() {
           )}
           <button
             onClick={() => setShowFonts(true)}
-            className="flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
+            title="字体管理"
+            className="flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 hover:bg-slate-700 sm:px-2.5"
           >
-            <Type className="h-3.5 w-3.5 text-sky-400" /> 字体管理
+            <Type className="h-3.5 w-3.5 text-sky-400" />
+            <span className="hidden md:inline">字体管理</span>
           </button>
           <button
             onClick={() => setShowSkills(true)}
-            className="flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
+            title="SKILL.md 规范管理"
+            className="flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 hover:bg-slate-700 sm:px-2.5"
           >
-            <BookText className="h-3.5 w-3.5 text-emerald-400" /> SKILL.md
+            <BookText className="h-3.5 w-3.5 text-emerald-400" />
+            <span className="hidden md:inline">SKILL.md</span>
           </button>
           <button
             onClick={() => setShowSettings(true)}
-            className="flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
+            title="API 设置"
+            className="flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 hover:bg-slate-700 sm:px-2.5"
           >
-            <KeyRound className="h-3.5 w-3.5 text-amber-400" /> API 设置
+            <KeyRound className="h-3.5 w-3.5 text-amber-400" />
+            <span className="hidden md:inline">API 设置</span>
           </button>
 
           {project && (
             <div className="relative">
               <button
                 onClick={() => setShowExportMenu((v) => !v)}
-                className="flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1 font-semibold text-slate-950 hover:bg-emerald-400"
+                title="导出资源包"
+                className="flex items-center gap-1 rounded-md bg-emerald-500 px-2 py-1 font-semibold text-slate-950 hover:bg-emerald-400 sm:px-3"
               >
-                <Download className="h-3.5 w-3.5" /> 导出资源包
+                <Download className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">导出资源包</span>
               </button>
               {showExportMenu && (
                 <div
@@ -446,48 +461,110 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main 3-column workspace */}
+      {/* Main workspace: 3 columns on lg+, single active pane + bottom nav on mobile/tablet */}
       {project ? (
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          <ResourceSidebar
-            project={project}
-            selectedTexture={selectedTexture}
-            onSelectTexture={(t) => setSelectedTexId(t.id)}
-            onProjectRefresh={() => openProject(project.id, selectedTexId)}
-            onVisionTriage={handleVisionTriage}
-            visionTriageBusy={visionTriageBusy}
-          />
-          <PreviewCanvas
-            projectId={project.id}
-            texture={selectedTexture}
-            allTextures={project.textures}
-            activeVersion={activeVersion}
-            annotations={annotations}
-            onAddAnnotation={(ann) => setAnnotations((prev) => [...prev, ann])}
-            onRemoveAnnotation={(id) => setAnnotations((prev) => prev.filter((a) => a.id !== id))}
-            onSavePixelEdit={handleSavePixelEdit}
-          />
-          <WorkbenchPanel
-            projectId={project.id}
-            texture={selectedTexture}
-            profiles={profiles}
-            selectedProfileId={selectedProfileId}
-            onSelectProfileId={setSelectedProfileId}
-            versions={versions}
-            activeVersion={activeVersion}
-            annotations={annotations}
-            onRemoveAnnotation={(id) => setAnnotations((prev) => prev.filter((a) => a.id !== id))}
-            onClearAnnotations={() => setAnnotations([])}
-            onGenerate={handleGenerate}
-            onRefine={handleRefine}
-            onRunScript={handleRunScript}
-            onRollback={handleRollback}
-            busy={busy}
-            scriptCode={scriptCode}
-            onScriptCodeChange={setScriptCode}
-            lastError={lastError}
-          />
-        </div>
+        <>
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            <div
+              className={`${
+                mobilePane === 'sidebar' ? 'flex w-full' : 'hidden'
+              } min-h-0 flex-1 lg:flex lg:w-auto lg:flex-none`}
+            >
+              <ResourceSidebar
+                project={project}
+                selectedTexture={selectedTexture}
+                onSelectTexture={(t) => {
+                  setSelectedTexId(t.id);
+                  setMobilePane('canvas');
+                }}
+                onProjectRefresh={() => openProject(project.id, selectedTexId)}
+                onVisionTriage={handleVisionTriage}
+                visionTriageBusy={visionTriageBusy}
+              />
+            </div>
+            <div
+              className={`${
+                mobilePane === 'canvas' ? 'flex w-full' : 'hidden'
+              } min-h-0 min-w-0 flex-1 lg:flex`}
+            >
+              <PreviewCanvas
+                projectId={project.id}
+                texture={selectedTexture}
+                allTextures={project.textures}
+                activeVersion={activeVersion}
+                annotations={annotations}
+                onAddAnnotation={(ann) => setAnnotations((prev) => [...prev, ann])}
+                onRemoveAnnotation={(id) => setAnnotations((prev) => prev.filter((a) => a.id !== id))}
+                onSavePixelEdit={handleSavePixelEdit}
+              />
+            </div>
+            <div
+              className={`${
+                mobilePane === 'agent' ? 'flex w-full' : 'hidden'
+              } min-h-0 flex-1 lg:flex lg:w-auto lg:flex-none`}
+            >
+              <WorkbenchPanel
+                projectId={project.id}
+                texture={selectedTexture}
+                profiles={profiles}
+                selectedProfileId={selectedProfileId}
+                onSelectProfileId={setSelectedProfileId}
+                versions={versions}
+                activeVersion={activeVersion}
+                annotations={annotations}
+                onRemoveAnnotation={(id) => setAnnotations((prev) => prev.filter((a) => a.id !== id))}
+                onClearAnnotations={() => setAnnotations([])}
+                onGenerate={handleGenerate}
+                onRefine={handleRefine}
+                onRunScript={handleRunScript}
+                onRollback={handleRollback}
+                busy={busy}
+                scriptCode={scriptCode}
+                onScriptCodeChange={setScriptCode}
+                lastError={lastError}
+              />
+            </div>
+          </div>
+
+          {/* Mobile/Tablet Bottom Navigation Bar */}
+          <nav className="grid shrink-0 grid-cols-3 border-t border-slate-800 bg-[#141722] pb-[env(safe-area-inset-bottom)] text-xs lg:hidden">
+            <button
+              onClick={() => setMobilePane('sidebar')}
+              className={`flex flex-col items-center justify-center gap-0.5 py-2 ${
+                mobilePane === 'sidebar' ? 'text-amber-400' : 'text-slate-400'
+              }`}
+            >
+              <FolderOpen className="h-4 w-4" />
+              <span className="text-[11px] font-medium">贴图列表</span>
+            </button>
+            <button
+              onClick={() => setMobilePane('canvas')}
+              className={`flex flex-col items-center justify-center gap-0.5 py-2 ${
+                mobilePane === 'canvas' ? 'text-amber-400' : 'text-slate-400'
+              }`}
+            >
+              <ImageIcon className="h-4 w-4" />
+              <span className="text-[11px] font-medium">画布预览</span>
+            </button>
+            <button
+              onClick={() => setMobilePane('agent')}
+              className={`relative flex flex-col items-center justify-center gap-0.5 py-2 ${
+                mobilePane === 'agent' ? 'text-amber-400' : 'text-slate-400'
+              }`}
+            >
+              <Sparkles className="h-4 w-4" />
+              <span className="text-[11px] font-medium">Agent 对话</span>
+              {annotations.length > 0 && (
+                <span className="absolute right-6 top-1 rounded-full bg-rose-500 px-1.5 text-[9px] font-bold text-white">
+                  {annotations.length}
+                </span>
+              )}
+              {busy && (
+                <span className="absolute right-5 top-1.5 h-2 w-2 animate-ping rounded-full bg-amber-400" />
+              )}
+            </button>
+          </nav>
+        </>
       ) : (
         <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
           <div className="max-w-md rounded-2xl border border-slate-800 bg-[#141722] p-8 shadow-xl">

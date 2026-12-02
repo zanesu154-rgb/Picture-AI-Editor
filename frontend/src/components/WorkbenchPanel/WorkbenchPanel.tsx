@@ -287,7 +287,7 @@ export function WorkbenchPanel({
 
   if (!texture) {
     return (
-      <aside className="flex h-full w-96 shrink-0 flex-col items-center justify-center border-l border-slate-800 bg-[#131620] p-6 text-center text-xs text-slate-500">
+      <aside className="flex h-full w-full shrink-0 flex-col items-center justify-center border-l border-slate-800 bg-[#131620] p-6 text-center text-xs text-slate-500 lg:w-96">
         选择贴图后可在此与 AI Agent 对话，发起代码驱动汉化、附带批注便签返修或微调 Python 脚本
       </aside>
     );
@@ -420,7 +420,7 @@ export function WorkbenchPanel({
     (effectiveMode === 'generate' || Boolean(inputText.trim()) || annotations.length > 0);
 
   return (
-    <aside className="flex h-full w-96 shrink-0 flex-col border-l border-slate-800 bg-[#131620]">
+    <aside className="flex h-full w-full shrink-0 flex-col border-l border-slate-800 bg-[#131620] lg:w-96">
       {/* Top Tabs */}
       <div className="grid shrink-0 grid-cols-3 border-b border-slate-800 text-xs">
         <button

@@ -456,6 +456,7 @@ export function PreviewCanvas({
   const [pan, setPan] = useState({ x: 24, y: 24 });
   const [isPanning, setIsPanning] = useState(false);
   const panStartRef = useRef<{ mx: number; my: number; px: number; py: number } | null>(null);
+  const pinchRef = useRef<{ dist: number; zoom: number } | null>(null);
   const spaceDownRef = useRef(false);
   const [panModDown, setPanModDown] = useState(false);
 
@@ -1393,6 +1394,49 @@ export function PreviewCanvas({
   };
 
   const handleViewportMouseUp = () => {
+    setIsPanning(false);
+    panStartRef.current = null;
+  };
+
+  const handleViewportTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (viewMode === 'uv_cards') return;
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchRef.current = { dist: Math.hypot(dx, dy) || 1, zoom };
+      panStartRef.current = null;
+      return;
+    }
+    if (e.touches.length === 1 && tool === 'pan') {
+      const t = e.touches[0];
+      setIsPanning(true);
+      panStartRef.current = { mx: t.clientX, my: t.clientY, px: pan.x, py: pan.y };
+    }
+  };
+
+  const handleViewportTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (viewMode === 'uv_cards') return;
+    if (e.touches.length === 2 && pinchRef.current) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy) || 1;
+      const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      const nextZoom = pinchRef.current.zoom * (dist / pinchRef.current.dist);
+      zoomAroundPoint(nextZoom, cx, cy);
+      return;
+    }
+    if (e.touches.length === 1 && isPanning && panStartRef.current) {
+      const t = e.touches[0];
+      setPan({
+        x: panStartRef.current.px + (t.clientX - panStartRef.current.mx),
+        y: panStartRef.current.py + (t.clientY - panStartRef.current.my),
+      });
+    }
+  };
+
+  const handleViewportTouchEnd = () => {
+    pinchRef.current = null;
     setIsPanning(false);
     panStartRef.current = null;
   };
@@ -2372,6 +2416,11 @@ export function PreviewCanvas({
           onMouseMove={handleViewportMouseMove}
           onMouseUp={handleViewportMouseUp}
           onMouseLeave={handleViewportMouseUp}
+          onTouchStart={handleViewportTouchStart}
+          onTouchMove={handleViewportTouchMove}
+          onTouchEnd={handleViewportTouchEnd}
+          onTouchCancel={handleViewportTouchEnd}
+          style={{ touchAction: 'none' }}
           className={`relative flex-1 overflow-hidden ${
             isPanning ? 'cursor-grabbing' : panModDown || tool === 'pan' ? 'cursor-grab' : ''
           }`}

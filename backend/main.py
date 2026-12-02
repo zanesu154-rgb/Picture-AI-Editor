@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.config import ROOT_DIR, ensure_dirs
+from backend.config import FRONTEND_DIST_DIR, ensure_dirs
 from backend.db import init_db
 from backend.routers import fonts, projects, settings, skills, workbench
 
@@ -59,7 +59,7 @@ def health():
 
 
 # Serve built React frontend in production / single-process mode
-FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
+FRONTEND_DIST = FRONTEND_DIST_DIR
 if FRONTEND_DIST.exists():
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():

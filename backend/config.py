@@ -3,14 +3,20 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 from pathlib import Path
 
+IS_FROZEN = bool(getattr(sys, "frozen", False))
 ROOT_DIR = Path(__file__).resolve().parent.parent
-BUILTIN_ASSETS_DIR = ROOT_DIR / "builtin_assets"
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", ROOT_DIR)).resolve() if IS_FROZEN else ROOT_DIR
+EXE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else ROOT_DIR
+
+BUILTIN_ASSETS_DIR = BUNDLE_DIR / "builtin_assets"
 BUILTIN_SKILLS_DIR = BUILTIN_ASSETS_DIR / "skills"
 BUILTIN_FONTS_MANIFEST = BUILTIN_ASSETS_DIR / "fonts" / "presets.json"
+FRONTEND_DIST_DIR = BUNDLE_DIR / "frontend" / "dist"
 
-DATA_DIR = Path(os.environ.get("PAE_DATA_DIR", str(ROOT_DIR / "data"))).resolve()
+DATA_DIR = Path(os.environ.get("PAE_DATA_DIR", str(EXE_DIR / "data"))).resolve()
 FONTS_DIR = DATA_DIR / "fonts"
 SKILLS_DIR = DATA_DIR / "skills"
 PROJECTS_DIR = DATA_DIR / "projects"

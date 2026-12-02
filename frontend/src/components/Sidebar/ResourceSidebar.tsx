@@ -148,7 +148,7 @@ export function ResourceSidebar({
   };
 
   return (
-    <aside className="flex h-full w-80 shrink-0 flex-col border-r border-slate-800 bg-[#131620]">
+    <aside className="flex h-full w-full shrink-0 flex-col border-r border-slate-800 bg-[#131620] lg:w-80">
       {/* Mode switcher */}
       <div className="grid grid-cols-3 border-b border-slate-800 text-xs">
         <button
