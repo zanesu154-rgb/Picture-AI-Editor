@@ -1,16 +1,26 @@
 """FastAPI entry point for Picture-AI-Editor."""
 from __future__ import annotations
 
+import base64
 from contextlib import asynccontextmanager
+import secrets
 import traceback
 from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from backend.config import FRONTEND_DIST_DIR, ensure_dirs
+from backend.config import (
+    ACCESS_PASSWORD,
+    FRONTEND_DIST_DIR,
+    PUBLIC_MODE,
+    ensure_dirs,
+    reset_owner_id,
+    sanitize_client_id,
+    set_owner_id,
+)
 from backend.db import init_db
 from backend.routers import fonts, projects, settings, skills, workbench
 
@@ -35,6 +45,39 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _workspace_isolation_and_auth(request: Request, call_next):
+    # Optional simple password gate (exempt /api/health for Railway/Docker healthchecks)
+    if ACCESS_PASSWORD and request.url.path != "/api/health":
+        auth = request.headers.get("authorization", "")
+        ok = False
+        if auth.lower().startswith("basic "):
+            try:
+                decoded = base64.b64decode(auth[6:].strip()).decode("utf-8", errors="ignore")
+                _, _, pwd = decoded.partition(":")
+                ok = secrets.compare_digest(pwd, ACCESS_PASSWORD)
+            except Exception:
+                ok = False
+        if not ok:
+            return Response(
+                content="Authentication required",
+                status_code=401,
+                headers={"WWW-Authenticate": 'Basic realm="Picture-AI-Editor"'},
+            )
+
+    token = None
+    if PUBLIC_MODE:
+        cid = sanitize_client_id(
+            request.headers.get("x-pae-client-id") or request.query_params.get("client_id")
+        )
+        token = set_owner_id(cid)
+    try:
+        return await call_next(request)
+    finally:
+        if token is not None:
+            reset_owner_id(token)
 
 
 @app.exception_handler(Exception)

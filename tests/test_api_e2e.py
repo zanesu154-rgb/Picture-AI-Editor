@@ -150,3 +150,36 @@ def test_render_text_1bit_exact_alpha():
             assert alphas == {90}, f"Expected exact 1-bit alpha 90, got {alphas}"
         else:
             assert r.status_code == 400
+
+
+def test_public_mode_profile_isolation(monkeypatch):
+    import backend.config as cfg
+    import backend.main as main_mod
+
+    monkeypatch.setattr(cfg, "PUBLIC_MODE", True)
+    monkeypatch.setattr(main_mod, "PUBLIC_MODE", True)
+
+    with TestClient(app) as client:
+        h_a = {"X-PAE-Client-ID": "u_alice_1234"}
+        h_b = {"X-PAE-Client-ID": "u_bob_5678"}
+
+        r = client.post(
+            "/api/profiles",
+            headers=h_a,
+            json={
+                "name": "Alice Key",
+                "provider": "openai",
+                "base_url": "https://api.example.com/v1",
+                "api_key": "sk-alice-secret-key",
+                "model": "gpt-4o",
+            },
+        )
+        assert r.status_code == 200, r.text
+        pid = r.json()["id"]
+        try:
+            # Alice sees her key; Bob sees none and cannot delete Alice's key
+            assert len(client.get("/api/profiles", headers=h_a).json()) >= 1
+            assert all(p["id"] != pid for p in client.get("/api/profiles", headers=h_b).json())
+            assert client.delete(f"/api/profiles/{pid}", headers=h_b).status_code == 404
+        finally:
+            client.delete(f"/api/profiles/{pid}", headers=h_a)

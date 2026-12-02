@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from backend.ai.llm_client import call_vision_llm
 from backend.ai.prompt_builder import build_vision_triage_request
-from backend.config import PROJECTS_DIR, ensure_dirs
+from backend.config import PROJECTS_DIR, PUBLIC_MODE, current_owner_id, ensure_dirs
 from backend.db import get_conn, now_ts, parse_json_col, row_to_dict
 from backend.mcbe.pack_exporter import export_full_pack, export_override_mcpack
 from backend.mcbe.pack_parser import (
@@ -61,11 +61,12 @@ def _persist_project(
         "lang_entries": [e.to_dict() for e in scan.lang_entries],
         "stats": scan.stats,
     }
+    owner = current_owner_id()
     with get_conn() as conn:
         conn.execute(
             """
-            INSERT INTO projects (id, name, source_type, source_filename, root_dir, meta_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO projects (id, name, source_type, source_filename, root_dir, meta_json, created_at, updated_at, owner_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 project_id,
@@ -76,6 +77,7 @@ def _persist_project(
                 json.dumps(meta, ensure_ascii=False),
                 ts,
                 ts,
+                owner,
             ),
         )
         for tex in scan.textures:
@@ -108,9 +110,11 @@ def _persist_project(
 
 @router.get("")
 def list_projects():
+    owner = current_owner_id()
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM projects ORDER BY updated_at DESC"
+            "SELECT * FROM projects WHERE owner_id = ? ORDER BY updated_at DESC",
+            (owner,),
         ).fetchall()
         out = []
         for r in rows:
@@ -168,6 +172,8 @@ async def import_archive(file: UploadFile = File(...)):
 
 @router.post("/import-directory")
 def import_directory(body: ImportDirBody):
+    if PUBLIC_MODE:
+        raise HTTPException(status_code=403, detail="在线公开模式下不支持读取服务器本地目录，请上传 .mcaddon / .mcpack / .zip 压缩包。")
     ensure_dirs()
     src = Path(body.directory_path).expanduser().resolve()
     if not src.exists() or not src.is_dir():
@@ -202,8 +208,11 @@ def _serialize_texture(r: dict[str, Any]) -> dict[str, Any]:
 
 @router.get("/{project_id}")
 def get_project_detail(project_id: str):
+    owner = current_owner_id()
     with get_conn() as conn:
-        proj = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        proj = row_to_dict(
+            conn.execute("SELECT * FROM projects WHERE id = ? AND owner_id = ?", (project_id, owner)).fetchone()
+        )
         if not proj:
             raise HTTPException(status_code=404, detail="项目不存在")
         tex_rows = conn.execute(
@@ -226,8 +235,9 @@ def get_project_detail(project_id: str):
 
 @router.delete("/{project_id}")
 def delete_project(project_id: str):
+    owner = current_owner_id()
     with get_conn() as conn:
-        cur = conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        cur = conn.execute("DELETE FROM projects WHERE id = ? AND owner_id = ?", (project_id, owner))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="项目不存在")
     proj_dir = PROJECTS_DIR / project_id

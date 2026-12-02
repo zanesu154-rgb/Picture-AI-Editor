@@ -1,12 +1,39 @@
 """Application configuration and local workspace paths."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 import hashlib
 import os
+import re
 import sys
 from pathlib import Path
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
+PUBLIC_MODE = os.environ.get("PAE_PUBLIC_MODE", "").strip().lower() in ("1", "true", "yes")
+ACCESS_PASSWORD = os.environ.get("PAE_ACCESS_PASSWORD", "").strip()
+
+_OWNER_ID_VAR: ContextVar[str] = ContextVar("pae_owner_id", default="")
+_SAFE_CLIENT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+
+
+def sanitize_client_id(raw: str | None) -> str:
+    val = (raw or "").strip()
+    return val if _SAFE_CLIENT_ID_RE.match(val) else "anon"
+
+
+def current_owner_id() -> str:
+    """Return active workspace owner_id (isolated per browser in PUBLIC_MODE, empty in local mode)."""
+    return _OWNER_ID_VAR.get() if PUBLIC_MODE else ""
+
+
+def set_owner_id(owner_id: str):
+    return _OWNER_ID_VAR.set(owner_id)
+
+
+def reset_owner_id(token) -> None:
+    _OWNER_ID_VAR.reset(token)
+
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", ROOT_DIR)).resolve() if IS_FROZEN else ROOT_DIR
 EXE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else ROOT_DIR

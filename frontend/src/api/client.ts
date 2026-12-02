@@ -326,8 +326,28 @@ export interface BedrockGeo3D {
   }[];
 }
 
+function getClientId(): string {
+  const key = 'pae_client_id';
+  try {
+    let cid = localStorage.getItem(key);
+    if (!cid || !/^[a-zA-Z0-9_-]{4,64}$/.test(cid)) {
+      const rand =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+          : Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+      cid = `u_${rand}`;
+      localStorage.setItem(key, cid);
+    }
+    return cid;
+  } catch {
+    return 'u_browser';
+  }
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, init);
+  const headers = new Headers(init?.headers || {});
+  headers.set('X-PAE-Client-ID', getClientId());
+  const resp = await fetch(url, { ...init, headers });
   if (!resp.ok) {
     let msg = `HTTP ${resp.status}`;
     try {

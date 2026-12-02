@@ -110,10 +110,16 @@ def init_db() -> None:
     ensure_dirs()
     with get_conn() as conn:
         conn.executescript(SCHEMA_SQL)
-        # Lightweight migration for existing databases
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(texture_items)").fetchall()}
-        if "backdrop_texture_id" not in cols:
+        # Lightweight migrations for existing databases
+        tex_cols = {r["name"] for r in conn.execute("PRAGMA table_info(texture_items)").fetchall()}
+        if "backdrop_texture_id" not in tex_cols:
             conn.execute("ALTER TABLE texture_items ADD COLUMN backdrop_texture_id TEXT")
+        prof_cols = {r["name"] for r in conn.execute("PRAGMA table_info(api_profiles)").fetchall()}
+        if "owner_id" not in prof_cols:
+            conn.execute("ALTER TABLE api_profiles ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''")
+        proj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
+        if "owner_id" not in proj_cols:
+            conn.execute("ALTER TABLE projects ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''")
 
 
 @contextmanager
