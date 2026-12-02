@@ -17,8 +17,10 @@ import {
   AnnotationBox,
   api,
   ApiProfile,
+  getApiBase,
   ProjectDetail,
   ProjectSummary,
+  setApiBase,
   TextureItem,
   TextureVersion,
 } from './api/client';
@@ -46,6 +48,9 @@ export default function App() {
   const [visionTriageBusy, setVisionTriageBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [mobilePane, setMobilePane] = useState<'sidebar' | 'canvas' | 'agent'>('canvas');
+  const isGitHubPages = typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+  const [backendBase, setBackendBase] = useState(() => getApiBase());
+  const [backendDraft, setBackendDraft] = useState(() => getApiBase());
 
   // Modals
   const [showSettings, setShowSettings] = useState(false);
@@ -460,6 +465,34 @@ export default function App() {
           )}
         </div>
       </header>
+
+      {/* GitHub Pages remote backend connection banner (hidden when already connected or self-hosted) */}
+      {isGitHubPages && !backendBase && (
+        <div className="flex flex-wrap items-center justify-center gap-2 border-b border-amber-500/40 bg-amber-950/35 px-3 py-2 text-xs text-amber-200">
+          <span>当前为 GitHub Pages 静态前端，请填写你的 Railway 后端地址以启用完整功能：</span>
+          <input
+            value={backendDraft}
+            onChange={(e) => setBackendDraft(e.target.value)}
+            placeholder="https://xxx.up.railway.app"
+            className="w-64 rounded border border-amber-500/50 bg-[#0d1017] px-2.5 py-1 font-mono text-xs text-slate-100 outline-none focus:border-amber-400"
+          />
+          <button
+            onClick={() => {
+              const cleaned = backendDraft.trim().replace(/\/+$/, '');
+              if (!/^https?:\/\//i.test(cleaned)) {
+                notify('请输入以 http:// 或 https:// 开头的后端地址');
+                return;
+              }
+              setApiBase(cleaned);
+              setBackendBase(cleaned);
+              window.location.reload();
+            }}
+            className="rounded bg-amber-500 px-3 py-1 font-semibold text-slate-950 hover:bg-amber-400"
+          >
+            连接后端
+          </button>
+        </div>
+      )}
 
       {/* Main workspace: 3 columns on lg+, single active pane + bottom nav on mobile/tablet */}
       {project ? (

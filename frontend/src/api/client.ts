@@ -326,6 +326,42 @@ export interface BedrockGeo3D {
   }[];
 }
 
+const API_BASE_KEY = 'pae_api_base';
+
+export function getApiBase(): string {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = params.get('backend')?.trim();
+    if (fromQuery && /^https?:\/\//i.test(fromQuery)) {
+      const clean = fromQuery.replace(/\/+$/, '');
+      localStorage.setItem(API_BASE_KEY, clean);
+      return clean;
+    }
+    const stored = localStorage.getItem(API_BASE_KEY)?.trim();
+    if (stored) return stored.replace(/\/+$/, '');
+  } catch {
+    // ignore storage errors
+  }
+  const envBase =
+    ((import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE || '').trim();
+  return envBase.replace(/\/+$/, '');
+}
+
+export function setApiBase(url: string): void {
+  try {
+    const clean = url.trim().replace(/\/+$/, '');
+    if (clean) localStorage.setItem(API_BASE_KEY, clean);
+    else localStorage.removeItem(API_BASE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function apiUrl(path: string): string {
+  const base = getApiBase();
+  return base ? `${base}${path}` : path;
+}
+
 function getClientId(): string {
   const key = 'pae_client_id';
   try {
@@ -347,7 +383,7 @@ function getClientId(): string {
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers || {});
   headers.set('X-PAE-Client-ID', getClientId());
-  const resp = await fetch(url, { ...init, headers });
+  const resp = await fetch(apiUrl(url), { ...init, headers });
   if (!resp.ok) {
     let msg = `HTTP ${resp.status}`;
     try {
@@ -413,7 +449,7 @@ export const api = {
     req(`/api/fonts/presets/${encodeURIComponent(presetId)}/download`, { method: 'POST' }),
   downloadAllFonts: () => req('/api/fonts/presets/download-all', { method: 'POST' }),
   fontPreviewUrl: (filename: string, size: number) =>
-    `/api/fonts/preview?filename=${encodeURIComponent(filename)}&size=${size}`,
+    apiUrl(`/api/fonts/preview?filename=${encodeURIComponent(filename)}&size=${size}`),
   renderText1Bit: async (body: {
     text: string;
     font_filename?: string;
@@ -428,9 +464,12 @@ export const api = {
     line_height?: number;
     align?: 'left' | 'center' | 'right';
   }): Promise<Blob> => {
-    const resp = await fetch('/api/fonts/render-text', {
+    const resp = await fetch(apiUrl('/api/fonts/render-text'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-PAE-Client-ID': getClientId(),
+      },
       body: JSON.stringify(body),
     });
     if (!resp.ok) {
@@ -483,9 +522,9 @@ export const api = {
       }
     ),
   originalImageUrl: (projectId: string, textureId: string) =>
-    `/api/projects/${projectId}/textures/${textureId}/original.png`,
+    apiUrl(`/api/projects/${projectId}/textures/${textureId}/original.png`),
   thumbImageUrl: (projectId: string, textureId: string) =>
-    `/api/projects/${projectId}/textures/${textureId}/thumb.png`,
+    apiUrl(`/api/projects/${projectId}/textures/${textureId}/thumb.png`),
   listInteractiveGuidebooks: (projectId: string) =>
     req<{
       items: { identifier: string; display_name: string; icon_texture_id: string | null }[];
@@ -500,15 +539,15 @@ export const api = {
       model: { entity_id: string; geometry: BedrockGeo3D; sibling_textures: Record<string, string> } | null;
     }>(`/api/projects/${projectId}/textures/${textureId}/model3d`),
   exportUrl: (projectId: string, mode: 'full_mcaddon' | 'full_zip' | 'override_mcpack') =>
-    `/api/projects/${projectId}/export?mode=${mode}`,
+    apiUrl(`/api/projects/${projectId}/export?mode=${mode}`),
 
   // Workbench
   listVersions: (projectId: string, textureId: string) =>
     req<TextureVersion[]>(`/api/projects/${projectId}/textures/${textureId}/versions`),
   versionImageUrl: (projectId: string, textureId: string, versionId: string) =>
-    `/api/projects/${projectId}/textures/${textureId}/versions/${versionId}/image.png`,
+    apiUrl(`/api/projects/${projectId}/textures/${textureId}/versions/${versionId}/image.png`),
   versionDiffUrl: (projectId: string, textureId: string, versionId: string) =>
-    `/api/projects/${projectId}/textures/${textureId}/versions/${versionId}/diff.png`,
+    apiUrl(`/api/projects/${projectId}/textures/${textureId}/versions/${versionId}/diff.png`),
   generate: (
     projectId: string,
     textureId: string,
