@@ -94,19 +94,19 @@ export function SettingsModal({ open, onClose, onUpdated }: Props) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-700/80 bg-[#151821] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
-          <div>
-            <h2 className="text-base font-semibold text-slate-100">大模型 API 配置</h2>
-            <p className="text-xs text-slate-400">支持 OpenAI 兼容格式及 Gemini 原生视觉接口，密钥仅保存在本地</p>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-2 backdrop-blur-xs sm:p-4">
+      <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-700/80 bg-[#151821] shadow-2xl sm:max-h-[88vh]">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-4 py-3 sm:px-5 sm:py-3.5">
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-slate-100 sm:text-base">大模型 API 配置</h2>
+            <p className="text-[11px] text-slate-400 sm:text-xs">支持 OpenAI 兼容格式及 Gemini 原生视觉接口，密钥仅保存在本地</p>
           </div>
-          <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+          <button onClick={onClose} className="shrink-0 rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="grid flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 md:grid-cols-5">
+        <div className="grid flex-1 grid-cols-1 gap-4 overflow-y-auto p-4 sm:p-5 md:grid-cols-5">
           {/* Saved profiles */}
           <div className="space-y-2 md:col-span-2">
             <div className="flex items-center justify-between">
@@ -203,7 +203,7 @@ export function SettingsModal({ open, onClose, onUpdated }: Props) {
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label className="mb-1 block text-xs text-slate-400">接口协议</label>
                 <select

@@ -385,12 +385,23 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   headers.set('X-PAE-Client-ID', getClientId());
   const resp = await fetch(apiUrl(url), { ...init, headers });
   if (!resp.ok) {
+    if (
+      (resp.status === 404 || resp.status === 405) &&
+      !getApiBase() &&
+      typeof window !== 'undefined' &&
+      window.location.hostname.endsWith('github.io')
+    ) {
+      throw new Error(
+        '当前为 GitHub Pages 静态页面，尚未连接后端服务器。请先在顶部填写 Railway 后端地址，或直接访问你的 Railway 网址。'
+      );
+    }
     let msg = `HTTP ${resp.status}`;
     try {
       const data = await resp.json();
       msg = data.detail || data.message || msg;
     } catch {
-      msg = await resp.text().catch(() => msg);
+      const text = await resp.text().catch(() => '');
+      if (text && !text.trim().startsWith('<')) msg = text;
     }
     throw new Error(msg);
   }

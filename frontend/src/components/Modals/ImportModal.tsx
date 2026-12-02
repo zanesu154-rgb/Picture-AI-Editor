@@ -47,19 +47,19 @@ export function ImportModal({ open, onClose, onImported }: Props) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-xl overflow-hidden rounded-xl border border-slate-700/80 bg-[#151821] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <Package className="h-4 w-4 text-amber-400" />
-            <h2 className="text-base font-semibold text-slate-100">导入 MCBE 附加包 / 资源包</h2>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-2 backdrop-blur-xs sm:p-4">
+      <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl border border-slate-700/80 bg-[#151821] shadow-2xl">
+        <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3 sm:px-5 sm:py-3.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <Package className="h-4 w-4 shrink-0 text-amber-400" />
+            <h2 className="truncate text-sm font-semibold text-slate-100 sm:text-base">导入 MCBE 附加包 / 资源包</h2>
           </div>
-          <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+          <button onClick={onClose} className="shrink-0 rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-5 p-5">
+        <div className="space-y-4 p-4 sm:space-y-5 sm:p-5">
           {/* Drag and drop zone */}
           <label
             onDragOver={(e) => {
@@ -73,7 +73,7 @@ export function ImportModal({ open, onClose, onImported }: Props) {
               const file = e.dataTransfer.files?.[0];
               if (file) uploadArchive(file);
             }}
-            className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-8 text-center transition ${
+            className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-5 text-center transition sm:p-8 ${
               dragOver
                 ? 'border-amber-400 bg-amber-500/10'
                 : 'border-slate-700 bg-[#11141c] hover:border-slate-500'
@@ -103,28 +103,28 @@ export function ImportModal({ open, onClose, onImported }: Props) {
           </label>
 
           {/* Local folder import */}
-          <div className="rounded-lg border border-slate-800 bg-[#11141c] p-4">
+          <div className="rounded-lg border border-slate-800 bg-[#11141c] p-3.5 sm:p-4">
             <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-slate-300">
-              <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-400" />
               或导入本地已解包目录路径
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-col gap-2 sm:flex-row">
               <input
                 value={dirPath}
                 onChange={(e) => setDirPath(e.target.value)}
                 placeholder="/path/to/unpacked_addon_folder"
-                className="flex-1 rounded-md border border-slate-700 bg-[#181c28] px-3 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-amber-500"
+                className="min-w-0 flex-1 rounded-md border border-slate-700 bg-[#181c28] px-3 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-amber-500"
               />
               <input
                 value={dirName}
                 onChange={(e) => setDirName(e.target.value)}
                 placeholder="项目名(可选)"
-                className="w-32 rounded-md border border-slate-700 bg-[#181c28] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-500"
+                className="w-full rounded-md border border-slate-700 bg-[#181c28] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-500 sm:w-32"
               />
               <button
                 onClick={handleDirImport}
                 disabled={busy || !dirPath.trim()}
-                className="rounded-md bg-slate-800 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-slate-700 disabled:opacity-40"
+                className="w-full shrink-0 rounded-md bg-slate-800 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-slate-700 disabled:opacity-40 sm:w-auto"
               >
                 导入
               </button>
@@ -132,7 +132,7 @@ export function ImportModal({ open, onClose, onImported }: Props) {
           </div>
 
           {error && (
-            <div className="rounded-md bg-rose-500/15 px-3 py-2 text-xs text-rose-300">{error}</div>
+            <div className="rounded-md bg-rose-500/15 px-3 py-2 text-xs break-words text-rose-300">{error}</div>
           )}
         </div>
       </div>
