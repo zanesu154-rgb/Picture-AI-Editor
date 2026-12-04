@@ -18,6 +18,24 @@ export interface SkillItem {
   content: string;
 }
 
+export interface CommunitySkillItem {
+  id: string;
+  title: string;
+  filename: string;
+  description: string;
+  author: string;
+  tags: string[];
+  content: string;
+  size: number;
+  downloads: number;
+  avg_rating: number;
+  rating_count: number;
+  my_rating: number;
+  is_mine: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface FontPreset {
   id: string;
   name: string;
@@ -448,6 +466,43 @@ export const api = {
     }),
   deleteSkill: (filename: string) =>
     req(`/api/skills/${encodeURIComponent(filename)}`, { method: 'DELETE' }),
+
+  // Community Skills Marketplace
+  listCommunitySkills: (q = '', sort: 'downloads' | 'rating' | 'newest' = 'downloads') =>
+    req<CommunitySkillItem[]>(
+      `/api/skills/community?q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}`
+    ),
+  publishCommunitySkill: (body: {
+    title: string;
+    filename: string;
+    description: string;
+    author: string;
+    tags: string;
+    content: string;
+  }) =>
+    req<CommunitySkillItem>('/api/skills/community', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  installCommunitySkill: (skillId: string) =>
+    req<{ ok: boolean; installed_filename: string; skill: CommunitySkillItem }>(
+      `/api/skills/community/${encodeURIComponent(skillId)}/install`,
+      { method: 'POST' }
+    ),
+  downloadCommunitySkill: (skillId: string) =>
+    req<{ ok: boolean; skill: CommunitySkillItem }>(
+      `/api/skills/community/${encodeURIComponent(skillId)}/download`,
+      { method: 'POST' }
+    ),
+  rateCommunitySkill: (skillId: string, score: number) =>
+    req<CommunitySkillItem>(`/api/skills/community/${encodeURIComponent(skillId)}/rate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ score }),
+    }),
+  deleteCommunitySkill: (skillId: string) =>
+    req(`/api/skills/community/${encodeURIComponent(skillId)}`, { method: 'DELETE' }),
 
   // Fonts
   listFonts: () => req<FontsResponse>('/api/fonts'),

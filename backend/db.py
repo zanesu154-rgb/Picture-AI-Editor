@@ -103,6 +103,29 @@ CREATE TABLE IF NOT EXISTS texture_chat_messages (
 
 CREATE INDEX IF NOT EXISTS idx_chat_tex
     ON texture_chat_messages (project_id, texture_id, created_at);
+
+CREATE TABLE IF NOT EXISTS community_skills (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '匿名作者',
+    tags TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    owner_id TEXT NOT NULL DEFAULT '',
+    downloads INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS community_skill_ratings (
+    skill_id TEXT NOT NULL,
+    rater_id TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (skill_id, rater_id),
+    FOREIGN KEY (skill_id) REFERENCES community_skills(id) ON DELETE CASCADE
+);
 """
 
 

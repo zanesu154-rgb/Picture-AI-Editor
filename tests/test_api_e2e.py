@@ -183,3 +183,43 @@ def test_public_mode_profile_isolation(monkeypatch):
             assert client.delete(f"/api/profiles/{pid}", headers=h_b).status_code == 404
         finally:
             client.delete(f"/api/profiles/{pid}", headers=h_a)
+
+
+def test_community_skill_marketplace_flow():
+    with TestClient(app) as client:
+        h_a = {"X-PAE-Client-ID": "u_skill_author_a"}
+        h_b = {"X-PAE-Client-ID": "u_skill_user_b"}
+        r = client.post(
+            "/api/skills/community",
+            headers=h_a,
+            json={
+                "title": "自动框选测试 SKILL",
+                "filename": "auto-box-test.md",
+                "author": "群友A",
+                "tags": "自动框选,图鉴",
+                "description": "自动识别文字与保护区",
+                "content": "# Auto Box Skill\n- keep icons safe\n",
+            },
+        )
+        assert r.status_code == 200, r.text
+        sid = r.json()["id"]
+        try:
+            # Search & list
+            listed = client.get("/api/skills/community?q=自动框选", headers=h_b).json()
+            assert any(s["id"] == sid for s in listed)
+
+            # Rate by two users (5 and 3 -> avg 4.0)
+            r1 = client.post(f"/api/skills/community/{sid}/rate", headers=h_a, json={"score": 5}).json()
+            assert r1["avg_rating"] == 5.0 and r1["rating_count"] == 1
+            r2 = client.post(f"/api/skills/community/{sid}/rate", headers=h_b, json={"score": 3}).json()
+            assert r2["avg_rating"] == 4.0 and r2["rating_count"] == 2 and r2["my_rating"] == 3
+
+            # Install + Download both increment download count
+            ins = client.post(f"/api/skills/community/{sid}/install", headers=h_b).json()
+            assert ins["ok"] and ins["skill"]["downloads"] == 1
+            dl = client.post(f"/api/skills/community/{sid}/download", headers=h_b).json()
+            assert dl["ok"] and dl["skill"]["downloads"] == 2
+        finally:
+            client.delete(f"/api/skills/community/{sid}", headers=h_a)
+            client.delete("/api/skills/auto-box-test.md")
+
