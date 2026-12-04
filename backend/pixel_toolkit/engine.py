@@ -278,18 +278,30 @@ def protect_columns(
             out_arr[y0:y1, cx0:cx1] = orig_arr[y0:y1, cx0:cx1]
 
 
+def _row_transition_counts(arr: np.ndarray, x0: int, x1: int, y0: int, y1: int, diff_thresh: int = 35) -> np.ndarray:
+    """Count horizontal pixel-to-pixel color/alpha transitions per row (text rows have many, flat borders have ~0)."""
+    sub = arr[y0:y1, x0:x1]
+    if sub.shape[1] < 2 or sub.shape[0] < 1:
+        return np.zeros((max(0, y1 - y0),), dtype=np.int32)
+    rgb_diff = np.abs(sub[:, 1:, :3].astype(np.int16) - sub[:, :-1, :3].astype(np.int16)).sum(axis=2)
+    alpha_diff = np.abs(sub[:, 1:, 3].astype(np.int16) - sub[:, :-1, 3].astype(np.int16))
+    trans = (rgb_diff >= diff_thresh) | (alpha_diff >= 25)
+    return trans.sum(axis=1).astype(np.int32)
+
+
 def sample_text_style(
     orig_arr: np.ndarray,
     box: tuple[int, int, int, int],
 ) -> dict[str, object]:
     """Sample exact foreground text color, background color, and tight text bbox from orig_arr.
 
-    Even if `box` is slightly loose around an English text block, this returns:
-    - `tight_box`: (x0, y0, x1, y1) snapped to actual foreground text pixels (or original box if none)
+    Even if `box` is slightly loose or drifted vertically by up to ±24px onto a flat border,
+    this snaps to the nearest real high-transition text band inside the same x-range and returns:
+    - `tight_box`: (x0, y0, x1, y1) snapped to actual foreground text pixels
     - `fg_rgba`: median (R, G, B, A) of the strongest foreground text pixels
-    - `bg_rgba`: median (R, G, B, A) of the 1-2px border ring around `box`
+    - `bg_rgba`: median (R, G, B, A) of the clean border ring around the text band
     - `bg_mode`: 'transparent' | 'inpaint'
-    - `text_pixel_count`: number of detected foreground pixels inside `box`
+    - `text_pixel_count`: number of detected foreground pixels
     """
     h, w = orig_arr.shape[:2]
     x0, y0, x1, y1 = box
@@ -304,7 +316,39 @@ def sample_text_style(
             "text_pixel_count": 0,
         }
 
-    # Collect 2px border ring outside box
+    # Check if the given box actually contains glyph strokes (horizontal color transitions).
+    # Flat wooden/parchment borders have ~0-2 horizontal transitions per row; text rows have >= 4.
+    box_trans = _row_transition_counts(orig_arr, x0, x1, y0, y1)
+    if int(np.sum(box_trans >= 4)) < 2:
+        # Search ±24px vertically for the nearest real text band in the same x-range
+        sy0 = max(0, y0 - 24)
+        sy1 = min(h, y1 + 24)
+        scan_trans = _row_transition_counts(orig_arr, x0, x1, sy0, sy1)
+        active = scan_trans >= 4
+        # Group active rows allowing <= 4px vertical gap (multi-line titles)
+        bands: list[tuple[int, int]] = []
+        cur_start: int | None = None
+        last_on = -99
+        for idx, is_on in enumerate(active):
+            if is_on:
+                if cur_start is None:
+                    cur_start = idx
+                last_on = idx
+            elif cur_start is not None and idx - last_on > 4:
+                if last_on - cur_start + 1 >= 3:
+                    bands.append((sy0 + cur_start, sy0 + last_on + 1))
+                cur_start = None
+        if cur_start is not None and last_on - cur_start + 1 >= 3:
+            bands.append((sy0 + cur_start, sy0 + last_on + 1))
+
+        if bands:
+            # Pick the text band closest to the original box center (preferring downward shift if tied)
+            box_cy = (y0 + y1) / 2.0
+            best_y0, best_y1 = min(bands, key=lambda b: abs(((b[0] + b[1]) / 2.0) - box_cy))
+            y0 = max(0, best_y0 - 2)
+            y1 = min(h, best_y1 + 2)
+
+    # Collect 2px border ring outside (possibly snapped) box
     rings: list[np.ndarray] = []
     if y0 > 0:
         rings.append(orig_arr[max(0, y0 - 2) : y0, x0:x1].reshape(-1, 4))
