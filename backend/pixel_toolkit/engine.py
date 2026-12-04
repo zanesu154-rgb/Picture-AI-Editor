@@ -428,38 +428,48 @@ def _inpaint_box_from_border(
         return
 
     opaque_ring = ring_px[ring_px[:, 3] >= 20]
-    med = np.median(opaque_ring if len(opaque_ring) else ring_px, axis=0).astype(np.float32)
+    pool = opaque_ring if len(opaque_ring) else ring_px
+    med_f = np.median(pool, axis=0).astype(np.float32)
+    # Pick an actual palette pixel from the border closest to median (no synthetic blended colors)
+    fallback_idx = int(np.argmin(np.abs(pool[:, :3].astype(np.float32) - med_f[:3]).sum(axis=1)))
+    fallback_px = pool[fallback_idx].astype(np.uint8)
 
     def _clean_edge(edge_arr: np.ndarray) -> np.ndarray:
-        """Replace outlier pixels (e.g. stray sprites/borders) on an edge strip with median."""
-        arr = edge_arr.astype(np.float32).copy()
-        dist = np.abs(arr[:, :3] - med[:3]).sum(axis=1)
+        """Replace outlier pixels (e.g. stray sprites/borders) on an edge strip with palette-exact fallback."""
+        arr = edge_arr.astype(np.uint8).copy()
+        dist = np.abs(arr[:, :3].astype(np.float32) - med_f[:3]).sum(axis=1)
         bad = (arr[:, 3] < 20) | (dist > 65)
-        arr[bad] = med
+        arr[bad] = fallback_px
         return arr
 
     bh, bw = y1 - y0, x1 - x0
-    top_e = _clean_edge(orig_arr[y0 - 1, x0:x1]) if y0 > 0 else np.tile(med, (bw, 1))
-    bot_e = _clean_edge(orig_arr[y1, x0:x1]) if y1 < h else np.tile(med, (bw, 1))
-    left_e = _clean_edge(orig_arr[y0:y1, x0 - 1]) if x0 > 0 else np.tile(med, (bh, 1))
-    right_e = _clean_edge(orig_arr[y0:y1, x1]) if x1 < w else np.tile(med, (bh, 1))
+    top_e = _clean_edge(orig_arr[y0 - 1, x0:x1]) if y0 > 0 else np.tile(fallback_px, (bw, 1))
+    bot_e = _clean_edge(orig_arr[y1, x0:x1]) if y1 < h else np.tile(fallback_px, (bw, 1))
+    left_e = _clean_edge(orig_arr[y0:y1, x0 - 1]) if x0 > 0 else np.tile(fallback_px, (bh, 1))
+    right_e = _clean_edge(orig_arr[y0:y1, x1]) if x1 < w else np.tile(fallback_px, (bh, 1))
 
-    # Smooth inverse-distance weighted blend of all 4 cleaned edges (preserves parchment mottling)
-    ys = np.arange(bh, dtype=np.float32)[:, None]
-    xs = np.arange(bw, dtype=np.float32)[None, :]
-    wt = 1.0 / (ys + 1.0)
-    wb = 1.0 / (bh - ys)
-    wl = 1.0 / (xs + 1.0)
-    wr = 1.0 / (bw - xs)
-    wsum = wt + wb + wl + wr
+    # Nearest-neighbor copy from the closest clean edge pixel (zero color blending / crisp pixel art)
+    ys = np.arange(bh, dtype=np.int32)[:, None]
+    xs = np.arange(bw, dtype=np.int32)[None, :]
+    dt = np.broadcast_to(ys + 1, (bh, bw))
+    db = np.broadcast_to(bh - ys, (bh, bw))
+    dl = np.broadcast_to(xs + 1, (bh, bw))
+    dr = np.broadcast_to(bw - xs, (bh, bw))
 
-    blended = (
-        wt[:, :, None] * top_e[None, :, :]
-        + wb[:, :, None] * bot_e[None, :, :]
-        + wl[:, :, None] * left_e[:, None, :]
-        + wr[:, :, None] * right_e[:, None, :]
-    ) / wsum[:, :, None]
-    out_arr[y0:y1, x0:x1] = np.clip(np.round(blended), 0, 255).astype(np.uint8)
+    dists = np.stack([dt, db, dl, dr], axis=0)  # (4, bh, bw)
+    nearest_side = np.argmin(dists, axis=0)      # (bh, bw)
+
+    cands = np.stack(
+        [
+            np.broadcast_to(top_e[None, :, :], (bh, bw, 4)),
+            np.broadcast_to(bot_e[None, :, :], (bh, bw, 4)),
+            np.broadcast_to(left_e[:, None, :], (bh, bw, 4)),
+            np.broadcast_to(right_e[:, None, :], (bh, bw, 4)),
+        ],
+        axis=0,
+    )
+    grid_y, grid_x = np.indices((bh, bw))
+    out_arr[y0:y1, x0:x1] = cands[nearest_side, grid_y, grid_x]
 
 
 def restore_background(

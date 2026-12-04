@@ -409,16 +409,18 @@ export function smartEraseSelection(
     return [data[idx], data[idx + 1], data[idx + 2], a];
   };
 
-  // Pre-collect clean border samples for subtle natural parchment texture grain
-  const cleanSamples: [number, number, number, number][] = [];
+  // Find the actual border pixel closest to median RGBA as a palette-exact fallback
+  let fallback: [number, number, number, number] = [medR, medG, medB, medA];
+  let bestFallbackDist = Infinity;
   for (let i = 0; i < ringR.length; i++) {
-    const diff = Math.abs(ringR[i] - medR) + Math.abs(ringG[i] - medG) + Math.abs(ringB[i] - medB);
-    if (diff <= 60) {
-      cleanSamples.push([ringR[i], ringG[i], ringB[i], ringA[i]]);
+    const d = Math.abs(ringR[i] - medR) + Math.abs(ringG[i] - medG) + Math.abs(ringB[i] - medB);
+    if (d < bestFallbackDist) {
+      bestFallbackDist = d;
+      fallback = [ringR[i], ringG[i], ringB[i], ringA[i]];
     }
   }
 
-  // Case 2: Inverse-distance weighted interpolation from the 4 nearest clean border pixels
+  // Case 2: Nearest-neighbor copy from the closest clean border pixel (zero color blending / zero muddiness)
   for (let y = y0; y < y1; y++) {
     const dt = y - (y0 - 1);
     const db = y1 - y;
@@ -431,47 +433,26 @@ export function smartEraseSelection(
       const topC = getBorderColor(x, y0 - 1) || getBorderColor(x, y0 - 2);
       const botC = getBorderColor(x, y1) || getBorderColor(x, y1 + 1);
 
-      let wSum = 0;
-      let rSum = 0;
-      let gSum = 0;
-      let bSum = 0;
-      let aSum = 0;
-
-      const add = (c: [number, number, number, number] | null, dist: number) => {
-        if (!c) return;
-        const w = 1 / Math.max(1, dist);
-        wSum += w;
-        rSum += c[0] * w;
-        gSum += c[1] * w;
-        bSum += c[2] * w;
-        aSum += c[3] * w;
+      let chosen: [number, number, number, number] | null = null;
+      let minDist = Infinity;
+      const consider = (c: [number, number, number, number] | null, dist: number) => {
+        if (c && dist < minDist) {
+          minDist = dist;
+          chosen = c;
+        }
       };
 
-      add(leftC, dl);
-      add(rightC, dr);
-      add(topC, dt);
-      add(botC, db);
+      consider(topC, dt);
+      consider(botC, db);
+      consider(leftC, dl);
+      consider(rightC, dr);
 
-      let outR = wSum > 0 ? rSum / wSum : medR;
-      let outG = wSum > 0 ? gSum / wSum : medG;
-      let outB = wSum > 0 ? bSum / wSum : medB;
-      let outA = wSum > 0 ? aSum / wSum : medA;
-
-      // Blend a tiny deterministic local grain from clean border samples so textured parchment looks natural
-      if (cleanSamples.length > 0) {
-        const hash = ((x * 73856093) ^ (y * 19349663)) >>> 0;
-        const grain = cleanSamples[hash % cleanSamples.length];
-        outR = outR * 0.78 + grain[0] * 0.22;
-        outG = outG * 0.78 + grain[1] * 0.22;
-        outB = outB * 0.78 + grain[2] * 0.22;
-        outA = outA * 0.85 + grain[3] * 0.15;
-      }
-
+      const finalPx = chosen || fallback;
       const idx = (y * width + x) * 4;
-      data[idx] = Math.max(0, Math.min(255, Math.round(outR)));
-      data[idx + 1] = Math.max(0, Math.min(255, Math.round(outG)));
-      data[idx + 2] = Math.max(0, Math.min(255, Math.round(outB)));
-      data[idx + 3] = Math.max(0, Math.min(255, Math.round(outA)));
+      data[idx] = finalPx[0];
+      data[idx + 1] = finalPx[1];
+      data[idx + 2] = finalPx[2];
+      data[idx + 3] = finalPx[3];
     }
   }
   return 'inpaint';
