@@ -278,28 +278,174 @@ def protect_columns(
             out_arr[y0:y1, cx0:cx1] = orig_arr[y0:y1, cx0:cx1]
 
 
+def sample_text_style(
+    orig_arr: np.ndarray,
+    box: tuple[int, int, int, int],
+) -> dict[str, object]:
+    """Sample exact foreground text color, background color, and tight text bbox from orig_arr.
+
+    Even if `box` is slightly loose around an English text block, this returns:
+    - `tight_box`: (x0, y0, x1, y1) snapped to actual foreground text pixels (or original box if none)
+    - `fg_rgba`: median (R, G, B, A) of the strongest foreground text pixels
+    - `bg_rgba`: median (R, G, B, A) of the 1-2px border ring around `box`
+    - `bg_mode`: 'transparent' | 'inpaint'
+    - `text_pixel_count`: number of detected foreground pixels inside `box`
+    """
+    h, w = orig_arr.shape[:2]
+    x0, y0, x1, y1 = box
+    x0, y0 = max(0, int(x0)), max(0, int(y0))
+    x1, y1 = min(w, int(x1)), min(h, int(y1))
+    if x1 <= x0 or y1 <= y0:
+        return {
+            "tight_box": (x0, y0, x1, y1),
+            "fg_rgba": (0, 0, 0, 255),
+            "bg_rgba": (0, 0, 0, 0),
+            "bg_mode": "transparent",
+            "text_pixel_count": 0,
+        }
+
+    # Collect 2px border ring outside box
+    rings: list[np.ndarray] = []
+    if y0 > 0:
+        rings.append(orig_arr[max(0, y0 - 2) : y0, x0:x1].reshape(-1, 4))
+    if y1 < h:
+        rings.append(orig_arr[y1 : min(h, y1 + 2), x0:x1].reshape(-1, 4))
+    if x0 > 0:
+        rings.append(orig_arr[y0:y1, max(0, x0 - 2) : x0].reshape(-1, 4))
+    if x1 < w:
+        rings.append(orig_arr[y0:y1, x1 : min(w, x1 + 2)].reshape(-1, 4))
+    ring_px = np.concatenate(rings, axis=0) if rings else orig_arr[y0:y1, x0:x1].reshape(-1, 4)
+
+    sub = orig_arr[y0:y1, x0:x1]
+    transparent_ratio = float(np.mean(ring_px[:, 3] < 20)) if len(ring_px) else 1.0
+
+    if transparent_ratio >= 0.6:
+        mask = sub[:, :, 3] >= 20
+        bg_rgba = (0, 0, 0, 0)
+        bg_mode = "transparent"
+        fg_candidates = sub[mask]
+    else:
+        opaque_ring = ring_px[ring_px[:, 3] >= 20]
+        med_bg = np.median(opaque_ring if len(opaque_ring) else ring_px, axis=0)
+        bg_rgba = tuple(int(round(v)) for v in med_bg)
+        bg_mode = "inpaint"
+        diff = np.abs(sub[:, :, :3].astype(np.int16) - med_bg[:3].astype(np.int16)).sum(axis=2)
+        mask = (sub[:, :, 3] >= 20) & (diff >= 32)
+        if np.any(mask):
+            # Take strongest 45% of contrasting pixels to avoid faint shadow/halos diluting fg color
+            vals = diff[mask]
+            thresh = max(32.0, float(np.percentile(vals, 55)))
+            fg_candidates = sub[(sub[:, :, 3] >= 20) & (diff >= thresh)]
+        else:
+            fg_candidates = np.empty((0, 4), dtype=np.uint8)
+
+    ys, xs = np.where(mask)
+    if len(xs) > 0 and len(fg_candidates) > 0:
+        tight_box = (int(x0 + xs.min()), int(y0 + ys.min()), int(x0 + xs.max() + 1), int(y0 + ys.max() + 1))
+        fg_med = np.median(fg_candidates, axis=0)
+        fg_rgba = tuple(int(round(v)) for v in fg_med)
+    else:
+        tight_box = (x0, y0, x1, y1)
+        fg_rgba = (0, 0, 0, 255)
+
+    return {
+        "tight_box": tight_box,
+        "fg_rgba": fg_rgba,
+        "bg_rgba": bg_rgba,
+        "bg_mode": bg_mode,
+        "text_pixel_count": int(len(xs)),
+    }
+
+
+def _inpaint_box_from_border(
+    out_arr: np.ndarray,
+    orig_arr: np.ndarray,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+) -> None:
+    """Seamlessly fill (x0, y0, x1, y1) using clean pixels from its immediate 2px border ring."""
+    h, w = orig_arr.shape[:2]
+    rings: list[np.ndarray] = []
+    if y0 > 0:
+        rings.append(orig_arr[max(0, y0 - 2) : y0, x0:x1].reshape(-1, 4))
+    if y1 < h:
+        rings.append(orig_arr[y1 : min(h, y1 + 2), x0:x1].reshape(-1, 4))
+    if x0 > 0:
+        rings.append(orig_arr[y0:y1, max(0, x0 - 2) : x0].reshape(-1, 4))
+    if x1 < w:
+        rings.append(orig_arr[y0:y1, x1 : min(w, x1 + 2)].reshape(-1, 4))
+    if not rings:
+        return
+    ring_px = np.concatenate(rings, axis=0)
+    if float(np.mean(ring_px[:, 3] < 20)) >= 0.6:
+        out_arr[y0:y1, x0:x1] = (0, 0, 0, 0)
+        return
+
+    opaque_ring = ring_px[ring_px[:, 3] >= 20]
+    med = np.median(opaque_ring if len(opaque_ring) else ring_px, axis=0).astype(np.float32)
+
+    def _clean_edge(edge_arr: np.ndarray) -> np.ndarray:
+        """Replace outlier pixels (e.g. stray sprites/borders) on an edge strip with median."""
+        arr = edge_arr.astype(np.float32).copy()
+        dist = np.abs(arr[:, :3] - med[:3]).sum(axis=1)
+        bad = (arr[:, 3] < 20) | (dist > 65)
+        arr[bad] = med
+        return arr
+
+    bh, bw = y1 - y0, x1 - x0
+    top_e = _clean_edge(orig_arr[y0 - 1, x0:x1]) if y0 > 0 else np.tile(med, (bw, 1))
+    bot_e = _clean_edge(orig_arr[y1, x0:x1]) if y1 < h else np.tile(med, (bw, 1))
+    left_e = _clean_edge(orig_arr[y0:y1, x0 - 1]) if x0 > 0 else np.tile(med, (bh, 1))
+    right_e = _clean_edge(orig_arr[y0:y1, x1]) if x1 < w else np.tile(med, (bh, 1))
+
+    # Smooth inverse-distance weighted blend of all 4 cleaned edges (preserves parchment mottling)
+    ys = np.arange(bh, dtype=np.float32)[:, None]
+    xs = np.arange(bw, dtype=np.float32)[None, :]
+    wt = 1.0 / (ys + 1.0)
+    wb = 1.0 / (bh - ys)
+    wl = 1.0 / (xs + 1.0)
+    wr = 1.0 / (bw - xs)
+    wsum = wt + wb + wl + wr
+
+    blended = (
+        wt[:, :, None] * top_e[None, :, :]
+        + wb[:, :, None] * bot_e[None, :, :]
+        + wl[:, :, None] * left_e[:, None, :]
+        + wr[:, :, None] * right_e[:, None, :]
+    ) / wsum[:, :, None]
+    out_arr[y0:y1, x0:x1] = np.clip(np.round(blended), 0, 255).astype(np.uint8)
+
+
 def restore_background(
     out_arr: np.ndarray,
     orig_arr: np.ndarray,
     box: tuple[int, int, int, int],
     sample_box: tuple[int, int, int, int] | None = None,
-    mode: str = "transparent",
+    mode: str = "inpaint",
 ) -> None:
     """Restore/clear a rectangular region (x0, y0, x1, y1) before drawing Chinese text.
 
     Modes:
+    - 'inpaint' (recommended for textured/parchment/solid): seamlessly fills from clean 2px border ring
+      (auto-clears to transparent if border is transparent; never copies icons from another coordinate!)
     - 'transparent': clear region to (0, 0, 0, 0)
     - 'tile': tile pixels from `sample_box` (x0, y0, x1, y1) in `orig_arr`
     - 'median': fill region with per-channel median color from `sample_box` (or `box` border)
     """
     x0, y0, x1, y1 = box
     h, w = out_arr.shape[:2]
-    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+    x0, y0, x1, y1 = max(0, int(x0)), max(0, int(y0)), min(w, int(x1)), min(h, int(y1))
     if x1 <= x0 or y1 <= y0:
         return
 
     if mode == "transparent":
         out_arr[y0:y1, x0:x1] = (0, 0, 0, 0)
+        return
+
+    if mode == "inpaint" or (mode == "tile" and sample_box is None):
+        _inpaint_box_from_border(out_arr, orig_arr, x0, y0, x1, y1)
         return
 
     if sample_box is not None:

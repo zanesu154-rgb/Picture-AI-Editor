@@ -32,7 +32,8 @@ You can directly `from pixel_toolkit import ...`:
 - `find_actual_y0(orig_arr, x0, x1, y_min, y_max)` -> int | None
 - `restore_stat_row(out_arr, orig_arr, hy, x_keep, x_end)`
 - `protect_columns(out_arr, orig_arr, col_ranges=((224,256),(480,512)), y_range=None)`
-- `restore_background(out_arr, orig_arr, (x0,y0,x1,y1), sample_box=None, mode="transparent"|"tile"|"median")`
+- `sample_text_style(orig_arr, (x0,y0,x1,y1))` -> `{"tight_box": (tx0,ty0,tx1,ty1), "fg_rgba": (r,g,b,a), "bg_rgba": (r,g,b,a), "bg_mode": "transparent"|"inpaint", "text_pixel_count": int}` (auto-snaps to exact English text bbox & samples exact text color!)
+- `restore_background(out_arr, orig_arr, (x0,y0,x1,y1), sample_box=None, mode="inpaint"|"transparent"|"tile"|"median")` (use `mode="inpaint"` for parchment/textured/solid backgrounds — seamlessly fills from immediate 2px border ring without risking copying icons!)
 - `clean_edge_shadow_pixels(arr, col_x=255, shadow_rgb=(60,30,47))`
 - Colors: `C_WHITE`, `C_BLACK`, `C_SHADOW`, `C_ORANGE`, `C_BRIGHT`, `C_BLUE`, `C_GREEN`, `CREAM_GRAD`, `ORANGE_GRAD`
 
@@ -177,45 +178,66 @@ def format_texture_traits(traits: dict[str, Any]) -> str:
 
 
 def _make_coord_grid_overlay(orig_png_path: Path) -> tuple[bytes, int] | None:
-    """Render a crisp pixel-coordinate grid + ruler margins over a copy of the texture.
+    """Render a crisp pixel-coordinate grid + high-contrast ruler margins over a copy of the texture.
 
     Returns (png_bytes, grid_step) so Vision LLMs can read exact original pixel (x, y)
-    coordinates without guessing.
+    coordinates without confusing the ruler margin with (0, 0).
     """
     try:
+        from PIL import ImageFont
+        from backend.pixel_toolkit.engine import get_font
+
         with Image.open(orig_png_path) as im:
             base = im.convert("RGBA")
         w, h = base.size
         step = 16 if max(w, h) <= 128 else 32 if max(w, h) <= 512 else 64
         scale = 2 if max(w, h) <= 256 else 1
         sw, sh = w * scale, h * scale
-        margin = 26
+        margin = 34
+
+        try:
+            label_font = get_font("12px", 12)
+        except Exception:
+            label_font = ImageFont.load_default()
 
         # Dark slate canvas with ruler margins on top & left so labels never obscure pixels
-        canvas = Image.new("RGBA", (sw + margin, sh + margin), (18, 22, 32, 255))
+        canvas = Image.new("RGBA", (sw + margin, sh + margin), (15, 18, 28, 255))
         scaled = base.resize((sw, sh), Image.Resampling.NEAREST) if scale > 1 else base
         canvas.alpha_composite(scaled, (margin, margin))
 
         overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
         od = ImageDraw.Draw(overlay)
+        # Bright border marking exact texture origin (0, 0) so margin is never counted into coords
+        od.rectangle([margin - 1, margin - 1, margin + sw, margin + sh], outline=(255, 220, 100, 230), width=1)
+        od.text((3, 10), "0,0", font=label_font, fill=(255, 220, 100, 255))
 
         for x in range(0, w + 1, step):
             px = margin + x * scale
             is_major = (x % (step * 2) == 0)
-            line_col = (255, 196, 64, 150) if is_major else (56, 210, 255, 95)
+            line_col = (255, 196, 64, 155) if is_major else (56, 210, 255, 95)
             od.line([(px, margin), (px, margin + sh)], fill=line_col, width=1)
             if x < w:
-                od.line([(px, margin - 4), (px, margin)], fill=(255, 220, 120, 220), width=1)
-                od.text((px + 2, 4), str(x), fill=(255, 225, 140, 255) if is_major else (160, 225, 255, 230))
+                od.line([(px, margin - 6), (px, margin)], fill=(255, 220, 120, 240), width=1)
+                od.text(
+                    (px + 2, 8),
+                    str(x),
+                    font=label_font,
+                    fill=(255, 230, 140, 255) if is_major else (165, 230, 255, 245),
+                )
 
         for y in range(0, h + 1, step):
             py = margin + y * scale
             is_major = (y % (step * 2) == 0)
-            line_col = (255, 196, 64, 150) if is_major else (56, 210, 255, 95)
+            line_col = (255, 196, 64, 155) if is_major else (56, 210, 255, 95)
             od.line([(margin, py), (margin + sw, py)], fill=line_col, width=1)
             if y < h:
-                od.line([(margin - 4, py), (margin, py)], fill=(255, 220, 120, 220), width=1)
-                od.text((2, py + 2), str(y), fill=(255, 225, 140, 255) if is_major else (160, 225, 255, 230))
+                od.line([(margin - 6, py), (margin, py)], fill=(255, 220, 120, 240), width=1)
+                od.text(
+                    (2, py + 2),
+                    str(y),
+                    font=label_font,
+                    fill=(255, 230, 140, 255) if is_major else (165, 230, 255, 245),
+                )
 
         canvas.alpha_composite(overlay)
         buf = io.BytesIO()
@@ -247,7 +269,7 @@ def build_initial_localization_request(
     traits_text = format_texture_traits(detect_texture_traits(orig_png_path, uv_slices))
     grid_res = _make_coord_grid_overlay(orig_png_path)
     grid_note = (
-        f"\n- 坐标标尺图：附图 2 叠加了 `step={grid_res[1]}px` 的像素坐标网格与标尺（刻度为原图像素坐标），请直接读图定位每个英文文字块与图标的安全边界，切勿凭感觉盲猜坐标。"
+        f"\n- 坐标标尺图：附图 2 叠加了 `step={grid_res[1]}px` 的像素坐标网格与标尺（**黑色边距外的亮黄框左上角 `0,0` 才是原图 (0,0)，切勿把黑色标尺边距算入坐标！**）。请先用 `sample_text_style(orig_arr, box)` 自动收紧到真实英文像素框并精确采样文字原色，再用 `restore_background(out_arr, orig_arr, tight_box, mode='inpaint')` 无缝擦除，严禁盲猜 `sample_box` 导致把图标贴到文字上！"
         if grid_res
         else ""
     )

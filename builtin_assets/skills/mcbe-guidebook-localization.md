@@ -5,11 +5,11 @@ Specialized SKILLs (dense small text / low-alpha text / sliced UI regions) may a
 
 ## 1. Analyze Before Drawing (mandatory)
 
-At the top of the script, analyze `orig_arr` and print a short report:
-* Every English text block: bbox `(x0, y0, x1, y1)`, measured glyph height (without shadow), line count, line pitch.
-* Foreground color(s), highlight color(s), and shadow color + offset **only if a shadow is actually present**.
-* Text alpha: the typical alpha of text pixels (255 for normal text).
-* Background type of each block: `transparent` / `flat` (single color) / `textured` (parchment, gradient, pattern).
+At the top of the script, analyze `orig_arr` using `sample_text_style(orig_arr, approx_box)` on every English text block and print a short report:
+* `tight_box`: exact `(x0, y0, x1, y1)` snapped to actual English text pixels (`text_pixel_count` MUST be `> 0`; if `0`, your approximate coordinates missed the text — fix them!).
+* `fg_rgba`: exact sampled foreground color & alpha (never guess black `#000000` when the original text is brown/terracotta/gold!).
+* Measured glyph height (without shadow), line count, line pitch, and shadow color + offset **only if a shadow is actually present**.
+* Background type of each block: `transparent` / `flat` / `textured` (parchment, gradient, pattern).
 
 Never hardcode colors or coordinates from another pack. Sample everything from `orig_arr`.
 
@@ -24,23 +24,22 @@ Pick the Chinese font by the measured English glyph height:
 | 10–13 px | `12px` |
 | 14+ px | `16` / `20` / `24` (closest) from `load_fusion_fonts()` |
 
-Fusion pixel fonts have top bearing; locate the real glyph top with a test render (`font.getbbox`) and align the visible Chinese glyph top to the original `actual_y0` (`find_actual_y0`). Chinese may extend at most 1px above/below the original line box.
+Fusion pixel fonts have top bearing; locate the real glyph top with a test render (`font.getbbox`) and align the visible Chinese glyph top to the original `actual_y0` (`find_actual_y0` or `tight_box[1]`). Chinese may extend at most 1px above/below the original line box.
 
 ## 3. Style Fidelity
 
 * 1-bit only (`fontmode = "1"`, no anti-aliasing).
-* Same foreground color; highlights map 1-to-1 to the originally highlighted words — never invent new highlights.
+* Use the exact `fg_rgba` sampled by `sample_text_style`; highlights map 1-to-1 to the originally highlighted words — never invent new highlights.
 * Shadow: replicate color and offset exactly when present; `shadow=None` when absent. Never invent shadows.
 * Gradient text only if the original uses a gradient (`draw_bl_gradient` with sampled top/bottom colors).
 * Same alignment as original (left / center / right) using the original block's x0 / center / x1.
 
 ## 4. Background Restoration
 
-Wipe only the English glyph area (bbox + shadow + 1px margin), choosing per block:
-* First verify from the attached **Coordinate Reference Grid** and `orig_arr` that every wipe box actually contains the target English text pixels (never wipe an empty wrong-Y box while leaving English untouched!).
-* `transparent` → `restore_background(..., mode="transparent")` (RGBA 0,0,0,0).
-* `flat` → `mode="median"` with a sample box of nearby clean background.
-* `textured` → `mode="tile"` with a `sample_box` taken strictly from a **pure background patch** (far from icons, illustrations, borders, or other text — never let `sample_box` overlap any sprite, or `tile` will smear stripes across the page!).
+Wipe only the English glyph area (`tight_box` + 1–2px margin):
+* First verify from the attached **Coordinate Reference Grid** (note: `0,0` is the bright yellow frame corner, NOT the dark ruler margin!) and `sample_text_style(orig_arr, box)["text_pixel_count"] > 0` that every wipe box actually covers the target English text pixels.
+* `transparent` → `restore_background(out_arr, orig_arr, wipe_box, mode="transparent")`.
+* `flat` or `textured` (parchment / wood / paper) → **always prefer `restore_background(out_arr, orig_arr, wipe_box, mode="inpaint")`**, which automatically fills from the clean 2px border ring around `wipe_box`. Avoid guessing a distant `sample_box` with `mode="tile"`, which risks pasting sprites/icons onto the text!
 
 ## 5. Protection
 

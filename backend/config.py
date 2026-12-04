@@ -57,6 +57,7 @@ _LEGACY_BUILTIN_SKILL_SHA256: dict[str, set[str]] = {
         "45b42ffb9113b0d27e7fe2f915e2a869058988eed0fa7b1f758ab928a7479bce",  # 9bcef26
         "316d8a2ad144734c06a3a489b7a0271ae289e400873d9f33a680b545858d50c7",  # da63819
         "f83c0eb0b6e3e1f862721a3ecf39affcae68f500ac63c354ceec538340366a5f",  # 5ac3d43
+        "4d46724a39382b0d9264f315cb4845287eed3601b518b48eee16dcd7970b10c6",  # 1211a9c
     },
 }
 
