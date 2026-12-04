@@ -492,7 +492,8 @@ export function PreviewCanvas({
   const [cursorPx, setCursorPx] = useState<{ x: number; y: number } | null>(null);
   const [hoverSurface, setHoverSurface] = useState<'orig' | 'edit' | null>(null);
   const [showPixelGrid, setShowPixelGrid] = useState(true);
-  const [tileGridStep, setTileGridStep] = useState<0 | 8 | 16>(0);
+  // 0 = off, -1 = auto by texture size, or explicit step (8/16/32/64/128)
+  const [tileGridStep, setTileGridStep] = useState<0 | -1 | 8 | 16 | 32 | 64 | 128>(0);
   const [shiftDown, setShiftDown] = useState(false);
 
   // Annotation box dragging
@@ -622,24 +623,32 @@ export function PreviewCanvas({
       const h = texH ?? texture?.height;
       const vp = viewportRef.current;
       if (!w || !h || !vp) {
-        setZoom(typeof window !== 'undefined' && window.innerWidth < 1024 ? 1 : 2);
+        const maxD = Math.max(w || 0, h || 0);
+        setZoom(maxD >= 1536 ? 0.35 : maxD >= 1024 ? 0.5 : typeof window !== 'undefined' && window.innerWidth < 1024 ? 1 : 2);
         setPan({ x: 12, y: 12 });
         return;
       }
-      const availW = Math.max(120, vp.clientWidth - 20);
-      const availH = Math.max(120, vp.clientHeight - 36);
+      const availW = Math.max(120, vp.clientWidth - 24);
+      const availH = Math.max(120, vp.clientHeight - 40);
       const fit = Math.min(availW / w, availH / h, 4);
-      const clamped = Math.max(0.4, Number(fit.toFixed(2)));
+      const clamped = Math.max(0.1, Number(fit.toFixed(2)));
       setZoom(clamped);
-      setPan({ x: 10, y: 8 });
+      setPan({ x: 12, y: 10 });
     },
     [texture?.width, texture?.height]
   );
 
   // Reset pan/brush/exposure when switching texture
   useEffect(() => {
-    if (typeof window !== 'undefined' && window.innerWidth < 1024 && texture) {
-      fitCanvasToViewport(texture.width, texture.height);
+    if (texture) {
+      const maxDim = Math.max(texture.width, texture.height);
+      const isMobile = typeof window !== 'undefined' && window.innerWidth < 1024;
+      if (isMobile || maxDim >= 1024) {
+        fitCanvasToViewport(texture.width, texture.height);
+      } else {
+        setZoom(maxDim <= 128 ? 3 : 2);
+        setPan({ x: 24, y: 24 });
+      }
     } else {
       setPan({ x: 24, y: 24 });
     }
@@ -987,7 +996,7 @@ export function PreviewCanvas({
       }
       if (e.key === '#' || (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'h')) {
         if (e.shiftKey && e.key.toLowerCase() === 'h') {
-          setTileGridStep((prev) => (prev === 0 ? 8 : prev === 8 ? 16 : 0));
+          setTileGridStep((prev) => (prev === 0 ? -1 : prev === -1 ? 16 : prev === 16 ? 64 : 0));
         } else {
           setShowPixelGrid((v) => !v);
         }
@@ -1500,7 +1509,7 @@ export function PreviewCanvas({
 
   // Cursor-centered zoom! Keeps the exact pixel under the mouse locked in place.
   const zoomAroundPoint = (newZoomRaw: number, clientX?: number, clientY?: number) => {
-    const clamped = Math.max(0.25, Math.min(24, Number(newZoomRaw.toFixed(3))));
+    const clamped = Math.max(0.1, Math.min(24, Number(newZoomRaw.toFixed(3))));
     const vp = viewportRef.current;
     if (!vp) {
       setZoom(clamped);
@@ -1579,7 +1588,7 @@ export function PreviewCanvas({
       const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
       const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
       const start = pinchRef.current;
-      const nextZoom = Math.max(0.25, Math.min(24, Number((start.zoom * (dist / start.dist)).toFixed(3))));
+      const nextZoom = Math.max(0.1, Math.min(24, Number((start.zoom * (dist / start.dist)).toFixed(3))));
       const vp = viewportRef.current;
       if (vp) {
         const rect = vp.getBoundingClientRect();
@@ -1763,12 +1772,28 @@ export function PreviewCanvas({
     })();
 
     const [prevR, prevG, prevB] = hexToRgba(brushColor);
-    // 1x1 pixel grid: <400% forced hidden; 400%~800% linear 0% -> 20%; >=800% locked at 20%
-    const gridAlpha = zoom < 4 ? 0 : zoom >= 8 ? 0.2 : ((zoom - 4) / 4) * 0.2;
+    const texMaxDim = Math.max(texture.width, texture.height);
+    // Size-adaptive 1x1 pixel grid thresholds:
+    // <=512px: 400%~800%; 513~1024px: 500%~900%; >1024px (e.g. 2048x2048): 600%~1000%
+    const fineGridStart = texMaxDim > 1024 ? 6 : texMaxDim > 512 ? 5 : 4;
+    const fineGridFull = fineGridStart + 4;
+    const gridAlpha =
+      zoom < fineGridStart ? 0 : zoom >= fineGridFull ? 0.2 : ((zoom - fineGridStart) / 4) * 0.2;
     const showFineGrid = showPixelGrid && gridAlpha > 0.002;
-    // Tile/block auxiliary grid (8x8 or 16x16): independent of 1x1 grid, visible at >=50% zoom
-    const showTileGrid = tileGridStep > 0 && zoom >= 0.5;
-    const tileGridPx = tileGridStep * zoom;
+
+    // Tile/block auxiliary grid: auto-picks step by initial image dimensions,
+    // and enforces >=12px screen cell spacing (12px~24px linear fade -> 32%) to prevent moire on 2048x2048
+    const autoTileStep =
+      texMaxDim <= 256 ? 8 : texMaxDim <= 512 ? 16 : texMaxDim <= 1024 ? 32 : texMaxDim <= 1536 ? 64 : 128;
+    const resolvedTileStep = tileGridStep === -1 ? autoTileStep : tileGridStep;
+    const tileGridPx = resolvedTileStep * zoom;
+    const tileGridAlpha =
+      resolvedTileStep <= 0 || tileGridPx < 12
+        ? 0
+        : tileGridPx >= 24
+          ? 0.32
+          : ((tileGridPx - 12) / 12) * 0.32;
+    const showTileGrid = tileGridAlpha > 0.004;
 
     return (
       <div
@@ -1843,7 +1868,7 @@ export function PreviewCanvas({
           />
         )}
 
-        {/* 1x1 Pixel Grid Overlay — <400% hidden, 400%~800% linear 0%->20%, >=800% locked 20% */}
+        {/* 1x1 Pixel Grid Overlay — size-adaptive threshold, linear 0%->20%, locked 20% */}
         {showFineGrid && (
           <div
             className="pointer-events-none absolute inset-0 z-20"
@@ -1855,13 +1880,12 @@ export function PreviewCanvas({
           />
         )}
 
-        {/* Independent Tile/Block Auxiliary Grid (8x8 or 16x16, visible at >=50% zoom) */}
+        {/* Independent Tile/Block Auxiliary Grid (auto-sized + >=12px anti-moire guard) */}
         {showTileGrid && (
           <div
             className="pointer-events-none absolute inset-0 z-20"
             style={{
-              backgroundImage:
-                'linear-gradient(to right, rgba(56, 189, 248, 0.34) 1px, transparent 1px), linear-gradient(to bottom, rgba(56, 189, 248, 0.34) 1px, transparent 1px)',
+              backgroundImage: `linear-gradient(to right, rgba(56, 189, 248, ${tileGridAlpha.toFixed(3)}) 1px, transparent 1px), linear-gradient(to bottom, rgba(56, 189, 248, ${tileGridAlpha.toFixed(3)}) 1px, transparent 1px)`,
               backgroundSize: `${tileGridPx}px ${tileGridPx}px`,
             }}
           />
@@ -2151,41 +2175,59 @@ export function PreviewCanvas({
               </button>
             )}
 
-            {viewMode !== 'uv_cards' && viewMode !== 'model_3d' && (
-              <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0d1017] p-0.5 text-[11px]">
-                <button
-                  onClick={() => setShowPixelGrid((v) => !v)}
-                  title="单格像素网格（<400% 自动隐藏，400%~800% 线性渐显，≥800% 稳定显示 20%；快捷键 H）"
-                  className={`flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition ${
-                    showPixelGrid
-                      ? 'bg-amber-500/20 text-amber-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Grid2x2 className="h-3.5 w-3.5" />
-                  1×1{showPixelGrid && zoom < 4 ? ' (≥400%)' : ''}
-                </button>
-                <span className="h-3 w-px bg-slate-700/80" />
-                <select
-                  value={tileGridStep}
-                  onChange={(e) => setTileGridStep(Number(e.target.value) as 0 | 8 | 16)}
-                  title="区块辅助网格（独立于 1×1 像素网格，≥50% 缩放即显示，适合 256×256/512×512 大画布对齐；快捷键 Shift+H）"
-                  className={`cursor-pointer bg-transparent px-1 py-0.5 outline-none ${
-                    tileGridStep > 0 ? 'font-medium text-sky-300' : 'text-slate-400'
-                  }`}
-                >
-                  <option value={0} className="bg-[#141722] text-slate-300">
-                    区块: 关
-                  </option>
-                  <option value={8} className="bg-[#141722] text-sky-300">
-                    区块: 8×8
-                  </option>
-                  <option value={16} className="bg-[#141722] text-sky-300">
-                    区块: 16×16
-                  </option>
-                </select>
-              </div>
-            )}
+            {viewMode !== 'uv_cards' && viewMode !== 'model_3d' && (() => {
+              const texMax = Math.max(texture.width, texture.height);
+              const fineStart = texMax > 1024 ? 6 : texMax > 512 ? 5 : 4;
+              const autoStep =
+                texMax <= 256 ? 8 : texMax <= 512 ? 16 : texMax <= 1024 ? 32 : texMax <= 1536 ? 64 : 128;
+              return (
+                <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0d1017] p-0.5 text-[11px]">
+                  <button
+                    onClick={() => setShowPixelGrid((v) => !v)}
+                    title={`单格像素网格（按当前尺寸 ${texture.width}×${texture.height} 自动判定：<${fineStart * 100}% 隐藏，${fineStart * 100}%~${(fineStart + 4) * 100}% 线性渐显，≥${(fineStart + 4) * 100}% 稳定 20%；快捷键 H）`}
+                    className={`flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition ${
+                      showPixelGrid
+                        ? 'bg-amber-500/20 text-amber-200'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Grid2x2 className="h-3.5 w-3.5" />
+                    1×1{showPixelGrid && zoom < fineStart ? ` (≥${fineStart * 100}%)` : ''}
+                  </button>
+                  <span className="h-3 w-px bg-slate-700/80" />
+                  <select
+                    value={tileGridStep}
+                    onChange={(e) => setTileGridStep(Number(e.target.value) as 0 | -1 | 8 | 16 | 32 | 64 | 128)}
+                    title="区块辅助网格（支持按画布尺寸自动匹配步长，且单格屏幕间距 <12px 自动隐藏防摩尔纹；快捷键 Shift+H）"
+                    className={`cursor-pointer bg-transparent px-1 py-0.5 outline-none ${
+                      tileGridStep !== 0 ? 'font-medium text-sky-300' : 'text-slate-400'
+                    }`}
+                  >
+                    <option value={0} className="bg-[#141722] text-slate-300">
+                      区块: 关
+                    </option>
+                    <option value={-1} className="bg-[#141722] text-sky-300">
+                      区块: 自动 ({autoStep}×{autoStep})
+                    </option>
+                    <option value={8} className="bg-[#141722] text-sky-300">
+                      区块: 8×8
+                    </option>
+                    <option value={16} className="bg-[#141722] text-sky-300">
+                      区块: 16×16
+                    </option>
+                    <option value={32} className="bg-[#141722] text-sky-300">
+                      区块: 32×32
+                    </option>
+                    <option value={64} className="bg-[#141722] text-sky-300">
+                      区块: 64×64
+                    </option>
+                    <option value={128} className="bg-[#141722] text-sky-300">
+                      区块: 128×128
+                    </option>
+                  </select>
+                </div>
+              );
+            })()}
 
             <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0d1017] px-2 py-1 text-[11px] text-slate-400">
               <ImageIcon className="h-3.5 w-3.5 text-amber-400" />
