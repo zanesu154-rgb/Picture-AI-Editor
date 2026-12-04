@@ -492,6 +492,7 @@ export function PreviewCanvas({
   const [cursorPx, setCursorPx] = useState<{ x: number; y: number } | null>(null);
   const [hoverSurface, setHoverSurface] = useState<'orig' | 'edit' | null>(null);
   const [showPixelGrid, setShowPixelGrid] = useState(true);
+  const [tileGridStep, setTileGridStep] = useState<0 | 8 | 16>(0);
   const [shiftDown, setShiftDown] = useState(false);
 
   // Annotation box dragging
@@ -985,7 +986,11 @@ export function PreviewCanvas({
         setShiftDown(true);
       }
       if (e.key === '#' || (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'h')) {
-        setShowPixelGrid((v) => !v);
+        if (e.shiftKey && e.key.toLowerCase() === 'h') {
+          setTileGridStep((prev) => (prev === 0 ? 8 : prev === 8 ? 16 : 0));
+        } else {
+          setShowPixelGrid((v) => !v);
+        }
         return;
       }
       if (tool !== 'brush') return;
@@ -1758,7 +1763,12 @@ export function PreviewCanvas({
     })();
 
     const [prevR, prevG, prevB] = hexToRgba(brushColor);
-    const gridAlpha = zoom >= 4 ? Math.min(0.36, 0.14 + (zoom - 4) * 0.03) : 0;
+    // 1x1 pixel grid: <400% forced hidden; 400%~800% linear 0% -> 20%; >=800% locked at 20%
+    const gridAlpha = zoom < 4 ? 0 : zoom >= 8 ? 0.2 : ((zoom - 4) / 4) * 0.2;
+    const showFineGrid = showPixelGrid && gridAlpha > 0.002;
+    // Tile/block auxiliary grid (8x8 or 16x16): independent of 1x1 grid, visible at >=50% zoom
+    const showTileGrid = tileGridStep > 0 && zoom >= 0.5;
+    const tileGridPx = tileGridStep * zoom;
 
     return (
       <div
@@ -1833,14 +1843,26 @@ export function PreviewCanvas({
           />
         )}
 
-        {/* 1x1 Pixel Grid Overlay — auto-appears when zoomed >= 400% */}
-        {showPixelGrid && zoom >= 4 && (
+        {/* 1x1 Pixel Grid Overlay — <400% hidden, 400%~800% linear 0%->20%, >=800% locked 20% */}
+        {showFineGrid && (
           <div
             className="pointer-events-none absolute inset-0 z-20"
             style={{
-              backgroundImage: `linear-gradient(to right, rgba(255,255,255,${gridAlpha}) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,${gridAlpha}) 1px, transparent 1px)`,
+              backgroundImage: `linear-gradient(to right, rgba(255,255,255,${gridAlpha.toFixed(3)}) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,${gridAlpha.toFixed(3)}) 1px, transparent 1px)`,
               backgroundSize: `${zoom}px ${zoom}px`,
               mixBlendMode: 'difference',
+            }}
+          />
+        )}
+
+        {/* Independent Tile/Block Auxiliary Grid (8x8 or 16x16, visible at >=50% zoom) */}
+        {showTileGrid && (
+          <div
+            className="pointer-events-none absolute inset-0 z-20"
+            style={{
+              backgroundImage:
+                'linear-gradient(to right, rgba(56, 189, 248, 0.34) 1px, transparent 1px), linear-gradient(to bottom, rgba(56, 189, 248, 0.34) 1px, transparent 1px)',
+              backgroundSize: `${tileGridPx}px ${tileGridPx}px`,
             }}
           />
         )}
@@ -2130,18 +2152,39 @@ export function PreviewCanvas({
             )}
 
             {viewMode !== 'uv_cards' && viewMode !== 'model_3d' && (
-              <button
-                onClick={() => setShowPixelGrid((v) => !v)}
-                title="单格像素网格（放大至 400%+ 自动显现，快捷键 H 或 #）"
-                className={`flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition ${
-                  showPixelGrid
-                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
-                    : 'border-slate-700 bg-[#0d1017] text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Grid2x2 className="h-3.5 w-3.5" />
-                网格{showPixelGrid && zoom < 4 ? ' (≥400%)' : ''}
-              </button>
+              <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0d1017] p-0.5 text-[11px]">
+                <button
+                  onClick={() => setShowPixelGrid((v) => !v)}
+                  title="单格像素网格（<400% 自动隐藏，400%~800% 线性渐显，≥800% 稳定显示 20%；快捷键 H）"
+                  className={`flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition ${
+                    showPixelGrid
+                      ? 'bg-amber-500/20 text-amber-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Grid2x2 className="h-3.5 w-3.5" />
+                  1×1{showPixelGrid && zoom < 4 ? ' (≥400%)' : ''}
+                </button>
+                <span className="h-3 w-px bg-slate-700/80" />
+                <select
+                  value={tileGridStep}
+                  onChange={(e) => setTileGridStep(Number(e.target.value) as 0 | 8 | 16)}
+                  title="区块辅助网格（独立于 1×1 像素网格，≥50% 缩放即显示，适合 256×256/512×512 大画布对齐；快捷键 Shift+H）"
+                  className={`cursor-pointer bg-transparent px-1 py-0.5 outline-none ${
+                    tileGridStep > 0 ? 'font-medium text-sky-300' : 'text-slate-400'
+                  }`}
+                >
+                  <option value={0} className="bg-[#141722] text-slate-300">
+                    区块: 关
+                  </option>
+                  <option value={8} className="bg-[#141722] text-sky-300">
+                    区块: 8×8
+                  </option>
+                  <option value={16} className="bg-[#141722] text-sky-300">
+                    区块: 16×16
+                  </option>
+                </select>
+              </div>
             )}
 
             <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0d1017] px-2 py-1 text-[11px] text-slate-400">
