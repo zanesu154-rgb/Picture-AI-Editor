@@ -488,8 +488,11 @@ export function PreviewCanvas({
   // Backdrop layering (for transparent guidebook/UI text textures)
   const [backdropChoice, setBackdropChoice] = useState<string>('auto');
 
-  // Cursor coordinate readout
+  // Cursor coordinate readout & pixel-art editing helpers
   const [cursorPx, setCursorPx] = useState<{ x: number; y: number } | null>(null);
+  const [hoverSurface, setHoverSurface] = useState<'orig' | 'edit' | null>(null);
+  const [showPixelGrid, setShowPixelGrid] = useState(true);
+  const [shiftDown, setShiftDown] = useState(false);
 
   // Annotation box dragging
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
@@ -520,6 +523,7 @@ export function PreviewCanvas({
   const editCanvasRef = useRef<HTMLCanvasElement>(null);
   const isDrawingRef = useRef(false);
   const lastDrawPtRef = useRef<{ x: number; y: number } | null>(null);
+  const lastCommittedPtRef = useRef<{ x: number; y: number } | null>(null);
   const undoStackRef = useRef<ImageData[]>([]);
   const redoStackRef = useRef<ImageData[]>([]);
   const [historyMeta, setHistoryMeta] = useState({ undo: 0, redo: 0 });
@@ -645,6 +649,7 @@ export function PreviewCanvas({
     setExposureMode('auto');
     setSelection(null);
     setFloatingPaste(null);
+    lastCommittedPtRef.current = null;
     undoStackRef.current = [];
     redoStackRef.current = [];
     setHistoryMeta({ undo: 0, redo: 0 });
@@ -963,16 +968,25 @@ export function PreviewCanvas({
     );
   }, [selection, selectionSource, commitFloatingPaste, pushUndoSnapshot, syncDisplayCanvas]);
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts (Aseprite-style pixel-art bindings)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
+        return;
+      }
       if (e.code === 'Space') {
         spaceDownRef.current = true;
         setPanModDown(true);
       }
       if (e.key === 'Control' || e.key === 'Meta') {
         setPanModDown(true);
+      }
+      if (e.key === 'Shift') {
+        setShiftDown(true);
+      }
+      if (e.key === '#' || (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'h')) {
+        setShowPixelGrid((v) => !v);
+        return;
       }
       if (tool !== 'brush') return;
 
@@ -1029,6 +1043,28 @@ export function PreviewCanvas({
         const dx = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
         const dy = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
         setFloatingPaste((prev) => (prev ? { ...prev, x: prev.x + dx, y: prev.y + dy } : null));
+        return;
+      }
+
+      // Single-key tool & brush-size shortcuts (without Ctrl/Meta/Alt)
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (key === 'b') {
+          setBrushTool('pencil');
+        } else if (key === 'e') {
+          setBrushTool('eraser');
+        } else if (key === 'g') {
+          setBrushTool('bucket');
+        } else if (key === 'i') {
+          setBrushTool('eyedropper');
+        } else if (key === 'm') {
+          setBrushTool('select');
+        } else if (key === 't') {
+          setBrushTool('text');
+        } else if (e.key === '[') {
+          setBrushSize((s) => Math.max(1, s - 1));
+        } else if (e.key === ']') {
+          setBrushSize((s) => Math.min(8, s + 1));
+        }
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -1039,10 +1075,14 @@ export function PreviewCanvas({
       if (e.key === 'Control' || e.key === 'Meta') {
         setPanModDown(spaceDownRef.current);
       }
+      if (e.key === 'Shift') {
+        setShiftDown(false);
+      }
     };
     const onBlur = () => {
       spaceDownRef.current = false;
       setPanModDown(false);
+      setShiftDown(false);
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
@@ -1304,14 +1344,26 @@ export function PreviewCanvas({
   // Pointer Events on editable canvas for reliable cross-browser drawing
   const handleBrushPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button === 1 || spaceDownRef.current || e.ctrlKey || e.metaKey) return;
-    if (e.button !== 0) return;
     if (e.pointerType === 'touch' && activeTouchCountRef.current >= 2) return;
+
+    const pt = getPixelCoords(e);
+    setCursorPx(pt);
+    setHoverSurface('edit');
+
+    // Right-click or Alt+click: instant pixel-art eyedropper without leaving current tool
+    if (e.button === 2 || (e.button === 0 && e.altKey)) {
+      e.stopPropagation();
+      e.preventDefault();
+      prevBrushToolRef.current = brushTool;
+      samplePixelColor('edit', pt.x, pt.y);
+      return;
+    }
+
+    if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     setBrushHint('');
-
-    const pt = getPixelCoords(e);
 
     // If eyedropper is active, sample color without disturbing any floating text/paste
     if (brushTool === 'eyedropper') {
@@ -1371,14 +1423,20 @@ export function PreviewCanvas({
 
     pushUndoSnapshot();
     isDrawingRef.current = true;
+    if (e.shiftKey && lastCommittedPtRef.current) {
+      paintLine(lastCommittedPtRef.current.x, lastCommittedPtRef.current.y, pt.x, pt.y);
+    } else {
+      paintPixelAt(pt.x, pt.y);
+    }
     lastDrawPtRef.current = pt;
-    paintPixelAt(pt.x, pt.y);
+    lastCommittedPtRef.current = pt;
     setBrushDirty(true);
   };
 
   const handleBrushPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const pt = getPixelCoords(e);
     setCursorPx(pt);
+    setHoverSurface('edit');
 
     if (pasteDragOffsetRef.current && floatingPasteRef.current) {
       e.stopPropagation();
@@ -1402,6 +1460,7 @@ export function PreviewCanvas({
     e.stopPropagation();
     paintLine(lastDrawPtRef.current.x, lastDrawPtRef.current.y, pt.x, pt.y);
     lastDrawPtRef.current = pt;
+    lastCommittedPtRef.current = pt;
   };
 
   const handleBrushPointerUp = (e?: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1436,7 +1495,7 @@ export function PreviewCanvas({
 
   // Cursor-centered zoom! Keeps the exact pixel under the mouse locked in place.
   const zoomAroundPoint = (newZoomRaw: number, clientX?: number, clientY?: number) => {
-    const clamped = Math.max(0.25, Math.min(12, Number(newZoomRaw.toFixed(3))));
+    const clamped = Math.max(0.25, Math.min(24, Number(newZoomRaw.toFixed(3))));
     const vp = viewportRef.current;
     if (!vp) {
       setZoom(clamped);
@@ -1515,7 +1574,7 @@ export function PreviewCanvas({
       const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
       const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
       const start = pinchRef.current;
-      const nextZoom = Math.max(0.25, Math.min(12, Number((start.zoom * (dist / start.dist)).toFixed(3))));
+      const nextZoom = Math.max(0.25, Math.min(24, Number((start.zoom * (dist / start.dist)).toFixed(3))));
       const vp = viewportRef.current;
       if (vp) {
         const rect = vp.getBoundingClientRect();
@@ -1643,21 +1702,35 @@ export function PreviewCanvas({
   ) => {
     const scaledW = Math.round(texture.width * zoom);
     const scaledH = Math.round(texture.height * zoom);
+    const usePixelCursorOverlay =
+      Boolean(options?.isEditableCanvas) &&
+      tool === 'brush' &&
+      !floatingPaste &&
+      !isPanning &&
+      !panModDown &&
+      hoverSurface === 'edit' &&
+      cursorPx !== null;
+
+    const hideSystemCursor =
+      usePixelCursorOverlay && zoom >= 4 && (brushTool === 'pencil' || brushTool === 'eraser');
+
     const cursorClass = isPanning
       ? 'cursor-grabbing'
       : panModDown
         ? 'cursor-grab'
-        : tool === 'annotate'
-          ? 'cursor-crosshair'
-          : tool === 'brush'
-            ? brushTool === 'eyedropper'
-              ? 'cursor-copy'
-              : brushTool === 'select'
-                ? 'cursor-crosshair'
-                : options?.isEditableCanvas
+        : hideSystemCursor
+          ? 'cursor-none'
+          : tool === 'annotate'
+            ? 'cursor-crosshair'
+            : tool === 'brush'
+              ? brushTool === 'eyedropper'
+                ? 'cursor-copy'
+                : brushTool === 'select'
                   ? 'cursor-crosshair'
-                  : 'cursor-not-allowed'
-            : 'cursor-grab';
+                  : options?.isEditableCanvas
+                    ? 'cursor-crosshair'
+                    : 'cursor-not-allowed'
+              : 'cursor-grab';
 
     const surfaceImgEl = surfaceKind === 'orig' ? origImgEl : locImgEl || origImgEl;
     const showSelectionHere =
@@ -1667,12 +1740,41 @@ export function PreviewCanvas({
       ((options?.isEditableCanvas && selectionSource === 'edit') ||
         (!options?.isEditableCanvas && surfaceKind === 'orig' && selectionSource === 'orig'));
 
+    // Pixel-exact brush/eraser footprint matching stampExactRgba()
+    const brushPreviewRect = (() => {
+      if (!usePixelCursorOverlay || !cursorPx) return null;
+      if (brushTool === 'pencil' || brushTool === 'eraser') {
+        const half = Math.floor(brushSize / 2);
+        const x0 = Math.max(0, cursorPx.x - half);
+        const y0 = Math.max(0, cursorPx.y - half);
+        const x1 = Math.min(texture.width, cursorPx.x - half + brushSize);
+        const y1 = Math.min(texture.height, cursorPx.y - half + brushSize);
+        return { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) };
+      }
+      if (brushTool === 'bucket' || brushTool === 'eyedropper') {
+        return { x: cursorPx.x, y: cursorPx.y, w: 1, h: 1 };
+      }
+      return null;
+    })();
+
+    const [prevR, prevG, prevB] = hexToRgba(brushColor);
+    const gridAlpha = zoom >= 4 ? Math.min(0.36, 0.14 + (zoom - 4) * 0.03) : 0;
+
     return (
       <div
         onMouseDown={(e) => handleSurfaceMouseDown(e, surfaceKind)}
-        onMouseMove={handleSurfaceMouseMove}
+        onMouseMove={(e) => {
+          setHoverSurface(options?.isEditableCanvas ? 'edit' : 'orig');
+          handleSurfaceMouseMove(e);
+        }}
         onMouseUp={handleSurfaceMouseUp}
-        onMouseLeave={() => setCursorPx(null)}
+        onMouseLeave={() => {
+          setCursorPx(null);
+          setHoverSurface(null);
+        }}
+        onContextMenu={(e) => {
+          if (options?.isEditableCanvas && tool === 'brush') e.preventDefault();
+        }}
         style={{ width: scaledW, height: scaledH, ...backdropStyle }}
         className={`checker-bg relative shrink-0 select-none overflow-hidden rounded border-2 ${
           options?.isEditableCanvas
@@ -1689,6 +1791,10 @@ export function PreviewCanvas({
             onPointerMove={handleBrushPointerMove}
             onPointerUp={handleBrushPointerUp}
             onPointerCancel={handleBrushPointerUp}
+            onPointerLeave={() => {
+              setCursorPx(null);
+              setHoverSurface(null);
+            }}
             style={{ width: scaledW, height: scaledH, touchAction: 'none' }}
             className="pixelated relative z-10 block"
           />
@@ -1724,6 +1830,68 @@ export function PreviewCanvas({
             draggable={false}
             style={{ width: scaledW, height: scaledH, opacity: diffOpacity }}
             className="pixelated pointer-events-none absolute inset-0 z-20"
+          />
+        )}
+
+        {/* 1x1 Pixel Grid Overlay — auto-appears when zoomed >= 400% */}
+        {showPixelGrid && zoom >= 4 && (
+          <div
+            className="pointer-events-none absolute inset-0 z-20"
+            style={{
+              backgroundImage: `linear-gradient(to right, rgba(255,255,255,${gridAlpha}) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,${gridAlpha}) 1px, transparent 1px)`,
+              backgroundSize: `${zoom}px ${zoom}px`,
+              mixBlendMode: 'difference',
+            }}
+          />
+        )}
+
+        {/* Shift+Click straight line guide (Aseprite-style) */}
+        {usePixelCursorOverlay &&
+          shiftDown &&
+          cursorPx &&
+          lastCommittedPtRef.current &&
+          (brushTool === 'pencil' || brushTool === 'eraser') && (
+            <svg
+              width={scaledW}
+              height={scaledH}
+              className="pointer-events-none absolute inset-0 z-25"
+            >
+              <line
+                x1={(lastCommittedPtRef.current.x + 0.5) * zoom}
+                y1={(lastCommittedPtRef.current.y + 0.5) * zoom}
+                x2={(cursorPx.x + 0.5) * zoom}
+                y2={(cursorPx.y + 0.5) * zoom}
+                stroke={brushTool === 'eraser' ? '#fb7185' : '#fbbf24'}
+                strokeWidth={1.5}
+                strokeDasharray="4 3"
+              />
+            </svg>
+          )}
+
+        {/* Pixel-Exact Brush / Eraser / Bucket / Eyedropper Hover Preview */}
+        {brushPreviewRect && (
+          <div
+            style={{
+              left: brushPreviewRect.x * zoom,
+              top: brushPreviewRect.y * zoom,
+              width: brushPreviewRect.w * zoom,
+              height: brushPreviewRect.h * zoom,
+              backgroundColor:
+                brushTool === 'pencil'
+                  ? `rgba(${prevR}, ${prevG}, ${prevB}, ${Math.max(0.25, (brushAlpha / 255) * 0.85)})`
+                  : brushTool === 'eraser'
+                    ? 'rgba(244, 63, 94, 0.24)'
+                    : 'transparent',
+              boxShadow:
+                brushTool === 'eraser'
+                  ? 'inset 0 0 0 1px rgba(251,113,133,0.95), 0 0 0 1px rgba(0,0,0,0.85)'
+                  : brushTool === 'eyedropper'
+                    ? 'inset 0 0 0 1px rgba(251,191,36,0.95), 0 0 0 1px rgba(0,0,0,0.85)'
+                    : brushTool === 'bucket'
+                      ? 'inset 0 0 0 1px rgba(34,211,238,0.95), 0 0 0 1px rgba(0,0,0,0.85)'
+                      : 'inset 0 0 0 1px rgba(0,0,0,0.85), 0 0 0 1px rgba(255,255,255,0.95)',
+            }}
+            className="pointer-events-none absolute z-30"
           />
         )}
 
@@ -1958,6 +2126,21 @@ export function PreviewCanvas({
               >
                 <Layers2 className="h-3.5 w-3.5" />
                 {overlapAlign ? '已重叠（点此恢复并排）' : '重叠对齐'}
+              </button>
+            )}
+
+            {viewMode !== 'uv_cards' && viewMode !== 'model_3d' && (
+              <button
+                onClick={() => setShowPixelGrid((v) => !v)}
+                title="单格像素网格（放大至 400%+ 自动显现，快捷键 H 或 #）"
+                className={`flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                  showPixelGrid
+                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
+                    : 'border-slate-700 bg-[#0d1017] text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Grid2x2 className="h-3.5 w-3.5" />
+                网格{showPixelGrid && zoom < 4 ? ' (≥400%)' : ''}
               </button>
             )}
 
@@ -2834,7 +3017,11 @@ export function PreviewCanvas({
       <div className="hidden items-center justify-between border-t border-slate-800 bg-[#12151f] px-4 py-1.5 font-mono text-[11px] text-slate-400 lg:flex">
         <span className="truncate">{texture.pack_rel_path}</span>
         <div className="flex items-center gap-4">
-          <span className="text-slate-500">滚轮以鼠标为中心缩放 · Ctrl+左键 / 空格 / 中键拖动</span>
+          <span className="text-slate-500">
+            {tool === 'brush'
+              ? 'B画笔 E橡皮 G桶 I吸管 M选区 T文字 · [/]粗细 · 右键/Alt吸色 · Shift连线 · H网格'
+              : '滚轮以鼠标为中心缩放 · Ctrl+左键 / 空格 / 中键拖动 · H网格'}
+          </span>
           <span>尺寸: {texture.width}×{texture.height}</span>
           <span>坐标: {cursorPx ? `(${cursorPx.x}, ${cursorPx.y})` : '—'}</span>
         </div>
