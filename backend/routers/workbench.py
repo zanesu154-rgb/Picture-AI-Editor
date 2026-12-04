@@ -167,6 +167,38 @@ def list_versions(project_id: str, texture_id: str):
     return [_serialize_version(dict(r)) for r in rows]
 
 
+@router.delete("/versions")
+def clear_versions(project_id: str, texture_id: str):
+    """Delete all localized versions & chat history for a texture and reset active_version_id to NULL."""
+    _load_project_and_texture(project_id, texture_id)
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT script_path, output_png_path, diff_png_path FROM texture_versions WHERE texture_id = ? AND project_id = ?",
+            (texture_id, project_id),
+        ).fetchall()
+        conn.execute(
+            "DELETE FROM texture_versions WHERE texture_id = ? AND project_id = ?",
+            (texture_id, project_id),
+        )
+        conn.execute(
+            "DELETE FROM texture_chat_messages WHERE texture_id = ? AND project_id = ?",
+            (texture_id, project_id),
+        )
+        conn.execute(
+            "UPDATE texture_items SET active_version_id = NULL WHERE id = ? AND project_id = ?",
+            (texture_id, project_id),
+        )
+    for r in rows:
+        for col in ("script_path", "output_png_path", "diff_png_path"):
+            p_str = r[col]
+            if p_str:
+                try:
+                    Path(p_str).unlink(missing_ok=True)
+                except OSError:
+                    pass
+    return {"ok": True, "deleted_versions": len(rows)}
+
+
 @router.get("/versions/{version_id}/image.png")
 def get_version_image(project_id: str, texture_id: str, version_id: str):
     with get_conn() as conn:

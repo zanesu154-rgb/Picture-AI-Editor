@@ -633,6 +633,11 @@ export const api = {
       `/api/projects/${projectId}/textures/${textureId}/rollback/${versionId}`,
       { method: 'POST' }
     ),
+  clearVersions: (projectId: string, textureId: string) =>
+    req<{ ok: boolean; deleted_versions: number }>(
+      `/api/projects/${projectId}/textures/${textureId}/versions`,
+      { method: 'DELETE' }
+    ),
   listChat: (projectId: string, textureId: string) =>
     req<ChatMessageRecord[]>(`/api/projects/${projectId}/textures/${textureId}/chat`),
   saveChatMessage: (projectId: string, textureId: string, msg: ChatMessageRecord) =>

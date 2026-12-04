@@ -244,6 +244,17 @@ export default function App() {
     notify(`已回退到 v${res.version.version_num}`);
   };
 
+  const handleClearVersions = async () => {
+    if (!project || !selectedTexture) return;
+    await api.clearVersions(project.id, selectedTexture.id);
+    setVersions([]);
+    setScriptCode('');
+    setAnnotations([]);
+    setLastError('');
+    await openProject(project.id, selectedTexture.id);
+    notify('已清除全部旧版本，恢复为未汉化原图（下次发送将全新生成）');
+  };
+
   const handleVisionTriage = async () => {
     if (!project) return;
     setVisionTriageBusy(true);
@@ -551,6 +562,7 @@ export default function App() {
                 onRefine={handleRefine}
                 onRunScript={handleRunScript}
                 onRollback={handleRollback}
+                onClearVersions={handleClearVersions}
                 busy={busy}
                 scriptCode={scriptCode}
                 onScriptCodeChange={setScriptCode}

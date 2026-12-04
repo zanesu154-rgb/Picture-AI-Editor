@@ -46,6 +46,7 @@ interface Props {
   onRefine: (extraInstruction: string, scriptCode: string) => Promise<AgentTurnResult>;
   onRunScript: (scriptCode: string) => Promise<void>;
   onRollback: (versionId: string) => Promise<void>;
+  onClearVersions: () => Promise<void>;
   busy: boolean;
   scriptCode: string;
   onScriptCodeChange: (code: string) => void;
@@ -225,6 +226,7 @@ export function WorkbenchPanel({
   onRefine,
   onRunScript,
   onRollback,
+  onClearVersions,
   busy,
   scriptCode,
   onScriptCodeChange,
@@ -749,25 +751,44 @@ export function WorkbenchPanel({
               <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1">
                 <div className="flex items-center gap-1.5">
                   {activeVersion ? (
-                    <button
-                      type="button"
-                      onClick={() => setForceGenerate((v) => !v)}
-                      title="切换「基于当前版本返修」或「忽略当前版本重新从头生成」"
-                      className={`flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium transition ${
-                        effectiveMode === 'refine'
-                          ? 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30'
-                          : 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
-                      }`}
-                    >
-                      <RefreshCw className="h-2.5 w-2.5" />
-                      {effectiveMode === 'refine' ? `返修 v${activeVersion.version_num}` : '从头生成'}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setForceGenerate((v) => !v)}
+                        title="切换「基于当前版本返修」或「忽略当前版本重新从头生成」"
+                        className={`flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium transition ${
+                          effectiveMode === 'refine'
+                            ? 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30'
+                            : 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
+                        }`}
+                      >
+                        <RefreshCw className="h-2.5 w-2.5" />
+                        {effectiveMode === 'refine' ? `返修 v${activeVersion.version_num}` : '从头生成'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          if (!confirm(`确定一键清除该贴图的全部 ${versions.length} 个旧版本与对话记录，恢复未汉化原图吗？`)) {
+                            return;
+                          }
+                          await onClearVersions();
+                          setChatByTexId((prev) => ({ ...prev, [texture.id]: [] }));
+                          setForceGenerate(false);
+                        }}
+                        title="一键清除该贴图全部旧版本与历史脚本，恢复未汉化原图，避免 AI 继续沿用旧版错误"
+                        className="flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-40"
+                      >
+                        <Trash2 className="h-2.5 w-2.5" />
+                        清除旧版
+                      </button>
+                    </>
                   ) : (
                     <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-300">
                       初次汉化
                     </span>
                   )}
-                  <span className="text-[10px] text-slate-500">Enter 发送 · Shift+Enter 换行</span>
+                  <span className="hidden text-[10px] text-slate-500 sm:inline">Enter 发送 · Shift+Enter 换行</span>
                 </div>
 
                 <button
@@ -825,6 +846,25 @@ export function WorkbenchPanel({
       {/* Versions Tab */}
       {tab === 'versions' && (
         <div className="flex-1 space-y-2 overflow-y-auto p-3 text-xs">
+          {versions.length > 0 && (
+            <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-[#141722] px-3 py-2">
+              <span className="text-[11px] text-slate-400">共 {versions.length} 个版本快照</span>
+              <button
+                disabled={busy}
+                onClick={async () => {
+                  if (!confirm(`确定一键清除该贴图的全部 ${versions.length} 个旧版本与对话记录，恢复未汉化原图吗？`)) {
+                    return;
+                  }
+                  await onClearVersions();
+                  setChatByTexId((prev) => ({ ...prev, [texture.id]: [] }));
+                  setForceGenerate(false);
+                }}
+                className="flex items-center gap-1 rounded bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/25 disabled:opacity-40"
+              >
+                <Trash2 className="h-3 w-3" /> 一键清除旧版本
+              </button>
+            </div>
+          )}
           {versions.length === 0 && (
             <div className="py-8 text-center text-slate-500">暂无版本快照</div>
           )}
