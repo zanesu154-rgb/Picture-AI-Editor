@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   Box,
   Check,
   ClipboardPaste,
@@ -21,6 +25,7 @@ import {
   RotateCcw,
   Save,
   Scissors,
+  SlidersHorizontal,
   Sparkles,
   SquareDashed,
   Sun,
@@ -458,9 +463,22 @@ export function PreviewCanvas({
   const [pan, setPan] = useState({ x: 24, y: 24 });
   const [isPanning, setIsPanning] = useState(false);
   const panStartRef = useRef<{ mx: number; my: number; px: number; py: number } | null>(null);
-  const pinchRef = useRef<{ dist: number; zoom: number } | null>(null);
+  const pinchRef = useRef<{
+    dist: number;
+    zoom: number;
+    cx: number;
+    cy: number;
+    px: number;
+    py: number;
+  } | null>(null);
+  const activeTouchCountRef = useRef(0);
   const spaceDownRef = useRef(false);
   const [panModDown, setPanModDown] = useState(false);
+
+  // Mobile collapsible toolbar drawers (keep canvas viewport maximal on <lg screens)
+  const [mobileViewOpen, setMobileViewOpen] = useState(false);
+  const [mobileBrushOptsOpen, setMobileBrushOptsOpen] = useState(false);
+  const [mobileTextOptsOpen, setMobileTextOptsOpen] = useState(false);
 
   // Side-by-side temporary overlap alignment toggle
   const [overlapAlign, setOverlapAlign] = useState(false);
@@ -593,9 +611,33 @@ export function PreviewCanvas({
     [allTextures, resolvedBackdrop.texId]
   );
 
+  const fitCanvasToViewport = useCallback(
+    (texW?: number, texH?: number) => {
+      const w = texW ?? texture?.width;
+      const h = texH ?? texture?.height;
+      const vp = viewportRef.current;
+      if (!w || !h || !vp) {
+        setZoom(typeof window !== 'undefined' && window.innerWidth < 1024 ? 1 : 2);
+        setPan({ x: 12, y: 12 });
+        return;
+      }
+      const availW = Math.max(120, vp.clientWidth - 20);
+      const availH = Math.max(120, vp.clientHeight - 36);
+      const fit = Math.min(availW / w, availH / h, 4);
+      const clamped = Math.max(0.4, Number(fit.toFixed(2)));
+      setZoom(clamped);
+      setPan({ x: 10, y: 8 });
+    },
+    [texture?.width, texture?.height]
+  );
+
   // Reset pan/brush/exposure when switching texture
   useEffect(() => {
-    setPan({ x: 24, y: 24 });
+    if (typeof window !== 'undefined' && window.innerWidth < 1024 && texture) {
+      fitCanvasToViewport(texture.width, texture.height);
+    } else {
+      setPan({ x: 24, y: 24 });
+    }
     setBrushDirty(false);
     setBrushHint('');
     setOverlapAlign(false);
@@ -606,7 +648,7 @@ export function PreviewCanvas({
     undoStackRef.current = [];
     redoStackRef.current = [];
     setHistoryMeta({ undo: 0, redo: 0 });
-  }, [texture?.id]);
+  }, [texture?.id, fitCanvasToViewport]);
 
   // Load orig, loc, and backdrop images (handles cached images cleanly)
   useEffect(() => {
@@ -1263,6 +1305,7 @@ export function PreviewCanvas({
   const handleBrushPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button === 1 || spaceDownRef.current || e.ctrlKey || e.metaKey) return;
     if (e.button !== 0) return;
+    if (e.pointerType === 'touch' && activeTouchCountRef.current >= 2) return;
     e.stopPropagation();
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -1440,11 +1483,18 @@ export function PreviewCanvas({
   };
 
   const handleViewportTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    activeTouchCountRef.current = e.touches.length;
     if (viewMode === 'uv_cards') return;
     if (e.touches.length === 2) {
+      // Abort any accidental 1-finger stroke/selection when 2nd finger lands
+      isDrawingRef.current = false;
+      lastDrawPtRef.current = null;
+      selectDragStartRef.current = null;
       const dx = e.touches[0].clientX - e.touches[1].clientX;
       const dy = e.touches[0].clientY - e.touches[1].clientY;
-      pinchRef.current = { dist: Math.hypot(dx, dy) || 1, zoom };
+      const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      pinchRef.current = { dist: Math.hypot(dx, dy) || 1, zoom, cx, cy, px: pan.x, py: pan.y };
       panStartRef.current = null;
       return;
     }
@@ -1456,6 +1506,7 @@ export function PreviewCanvas({
   };
 
   const handleViewportTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    activeTouchCountRef.current = e.touches.length;
     if (viewMode === 'uv_cards') return;
     if (e.touches.length === 2 && pinchRef.current) {
       const dx = e.touches[0].clientX - e.touches[1].clientX;
@@ -1463,8 +1514,22 @@ export function PreviewCanvas({
       const dist = Math.hypot(dx, dy) || 1;
       const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
       const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-      const nextZoom = pinchRef.current.zoom * (dist / pinchRef.current.dist);
-      zoomAroundPoint(nextZoom, cx, cy);
+      const start = pinchRef.current;
+      const nextZoom = Math.max(0.25, Math.min(12, Number((start.zoom * (dist / start.dist)).toFixed(3))));
+      const vp = viewportRef.current;
+      if (vp) {
+        const rect = vp.getBoundingClientRect();
+        const sx = start.cx - rect.left;
+        const sy = start.cy - rect.top;
+        const nx = cx - rect.left;
+        const ny = cy - rect.top;
+        const ratio = nextZoom / start.zoom;
+        setPan({
+          x: nx - (sx - start.px) * ratio,
+          y: ny - (sy - start.py) * ratio,
+        });
+      }
+      setZoom(nextZoom);
       return;
     }
     if (e.touches.length === 1 && isPanning && panStartRef.current) {
@@ -1476,10 +1541,15 @@ export function PreviewCanvas({
     }
   };
 
-  const handleViewportTouchEnd = () => {
-    pinchRef.current = null;
-    setIsPanning(false);
-    panStartRef.current = null;
+  const handleViewportTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    activeTouchCountRef.current = e.touches.length;
+    if (e.touches.length < 2) {
+      pinchRef.current = null;
+    }
+    if (e.touches.length === 0) {
+      setIsPanning(false);
+      panStartRef.current = null;
+    }
   };
 
   // Annotation / read-only surface handlers
@@ -1736,307 +1806,479 @@ export function PreviewCanvas({
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-[#0e1017]">
       {/* Top View & Tool Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#141722] px-3 py-2 text-xs">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="flex items-center gap-0.5 rounded-lg bg-[#0d1017] p-0.5">
-            <button
-              onClick={() => setViewMode('side_by_side')}
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
-                viewMode === 'side_by_side' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Columns2 className="h-3.5 w-3.5" /> 并排对比
-            </button>
-            <button
-              onClick={() => setViewMode('diff_overlay')}
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
-                viewMode === 'diff_overlay' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Layers className="h-3.5 w-3.5" /> 差异高亮
-            </button>
-            <button
-              onClick={() => setViewMode('uv_cards')}
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
-                viewMode === 'uv_cards' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Monitor className="h-3.5 w-3.5" /> 游戏内 / UV ({effectiveSlices.length})
-            </button>
-            <button
-              onClick={() => setViewMode('model_3d')}
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
-                viewMode === 'model_3d' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Box className="h-3.5 w-3.5" /> 3D 模型
-            </button>
-          </div>
-
-          {viewMode === 'side_by_side' && locUrl && (
-            <button
-              onClick={() => setOverlapAlign((v) => !v)}
-              title="临时将原图与汉化图重叠，检查是否像素级对齐；再次点击恢复并排"
-              className={`flex items-center gap-1 rounded-md border px-2.5 py-1 font-medium transition ${
-                overlapAlign
-                  ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
-                  : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
-              }`}
-            >
-              <Layers2 className="h-3.5 w-3.5" />
-              {overlapAlign ? '已重叠（点此恢复并排）' : '重叠对齐'}
-            </button>
-          )}
-
-          <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0d1017] px-2 py-1 text-[11px] text-slate-400">
-            <ImageIcon className="h-3.5 w-3.5 text-amber-400" />
-            <span>底色/底图:</span>
-            <select
-              value={backdropChoice}
-              onChange={(e) => setBackdropChoice(e.target.value)}
-              className="max-w-[140px] bg-transparent text-slate-200 outline-none"
-            >
-              <option value="auto" className="bg-[#141722]">
-                {texture.backdrop_texture_id ? '自动关联底图' : '透明棋盘格'}
-              </option>
-              <option value="none" className="bg-[#141722]">
-                透明棋盘格
-              </option>
-              <option value="color_dark" className="bg-[#141722]">
-                深紫图鉴底 (#331546)
-              </option>
-              <option value="color_parchment" className="bg-[#141722]">
-                羊皮纸底 (#E3CFA7)
-              </option>
-              {backdropCandidates.map((t) => (
-                <option key={t.id} value={t.id} className="bg-[#141722]">
-                  {t.pack_rel_path.split('/').slice(-2).join('/')}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {showNonInGameExposure && (
-            <div
-              title={
-                autoExposureInfo.isLowAlpha
-                  ? `检测到低透明度贴图（中位 α=${autoExposureInfo.medianAlpha}），仅调整预览曝光，画笔与保存始终写入真实透明度`
-                  : '非游戏内预览曝光补偿（不影响原图与保存的真实像素/透明度）'
-              }
-              className={`flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] ${
-                Math.abs(effectiveExposure - 1) >= 0.01
-                  ? 'border-amber-500/50 bg-amber-950/30 text-amber-200'
-                  : 'border-slate-800 bg-[#0d1017] text-slate-400'
-              }`}
-            >
-              <Sun className="h-3.5 w-3.5 text-amber-400" />
-              <span>曝光:</span>
+      <div className="border-b border-slate-800 bg-[#141722] px-2 py-1.5 text-xs lg:px-3 lg:py-2">
+        {/* Mobile compact 1-row bar: tools + zoom + collapsible view settings toggle */}
+        <div className="flex items-center justify-between gap-1.5 overflow-x-auto lg:hidden">
+          {viewMode !== 'uv_cards' && (
+            <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-[#0d1017] p-0.5">
               <button
-                onClick={() => setExposureMode('auto')}
-                className={`rounded px-1.5 py-0.5 text-[10px] ${
-                  exposureMode === 'auto'
-                    ? 'bg-amber-500 font-semibold text-slate-950'
-                    : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                onClick={() => setTool('pan')}
+                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
+                  tool === 'pan' ? 'bg-slate-700 font-medium text-white' : 'text-slate-400'
                 }`}
               >
-                自动{autoExposureInfo.isLowAlpha ? ` ${autoExposureInfo.autoGain.toFixed(1)}×` : ''}
+                <Hand className="h-3.5 w-3.5" /> 拖动
+              </button>
+              <button
+                onClick={() => setTool('annotate')}
+                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
+                  tool === 'annotate' ? 'bg-rose-500/30 font-medium text-rose-200' : 'text-slate-400'
+                }`}
+              >
+                <Crosshair className="h-3.5 w-3.5" /> 批注
               </button>
               <button
                 onClick={() => {
-                  setExposureMode('manual');
-                  setManualExposure(1);
+                  setTool('brush');
+                  if (viewMode === 'diff_overlay') setViewMode('side_by_side');
+                  setOverlapAlign(false);
+                  setBrushSoloCanvas(true);
+                  setMobileViewOpen(false);
+                  fitCanvasToViewport();
                 }}
-                title="恢复原始透明度与亮度 (1.0×)，同步查看画笔真实透明度效果"
-                className={`rounded px-1.5 py-0.5 text-[10px] ${
-                  Math.abs(effectiveExposure - 1) < 0.01 && exposureMode === 'manual'
-                    ? 'bg-emerald-500 font-semibold text-slate-950'
-                    : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
+                  tool === 'brush' ? 'bg-emerald-500/30 font-medium text-emerald-200' : 'text-slate-400'
                 }`}
               >
-                原透明度
+                <Paintbrush className="h-3.5 w-3.5" /> 画笔
               </button>
-              <input
-                type="range"
-                min={0.5}
-                max={8}
-                step={0.1}
-                value={effectiveExposure}
-                onChange={(e) => {
-                  setExposureMode('manual');
-                  setManualExposure(parseFloat(e.target.value));
-                }}
-                className="w-16 accent-amber-400"
-              />
-              <span className="w-8 text-right font-mono text-[10px] text-amber-300">
-                {effectiveExposure.toFixed(1)}×
-              </span>
             </div>
           )}
-        </div>
 
-        {/* Right tools */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          {viewMode === 'side_by_side' && overlapAlign && (
-            <label className="flex items-center gap-1 text-[11px] text-cyan-300">
-              叠层
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={overlapOpacity}
-                onChange={(e) => setOverlapOpacity(parseFloat(e.target.value))}
-                className="w-16 accent-cyan-400"
-              />
-            </label>
-          )}
-
-          {viewMode === 'diff_overlay' && (
-            <label className="flex items-center gap-1 text-[11px] text-slate-400">
-              差异
-              <input
-                type="range"
-                min={0.1}
-                max={1}
-                step={0.1}
-                value={diffOpacity}
-                onChange={(e) => setDiffOpacity(parseFloat(e.target.value))}
-                className="w-16 accent-amber-500"
-              />
-            </label>
-          )}
-
-          {viewMode !== 'uv_cards' && (
-            <>
-              <div className="flex items-center gap-0.5 rounded-md bg-[#0d1017] p-0.5">
-                <button
-                  onClick={() => setTool('pan')}
-                  title="拖动平移画布（滚轮以鼠标为中心缩放）"
-                  className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
-                    tool === 'pan' ? 'bg-slate-700 font-medium text-white' : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <Hand className="h-3.5 w-3.5" /> 拖动
-                </button>
-                <button
-                  onClick={() => setTool('annotate')}
-                  title="点击或拉框添加批注发给 AI 返修"
-                  className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
-                    tool === 'annotate' ? 'bg-rose-500/30 font-medium text-rose-200' : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <Crosshair className="h-3.5 w-3.5" /> 批注
-                </button>
-                <button
-                  onClick={() => {
-                    setTool('brush');
-                    if (viewMode === 'diff_overlay') setViewMode('side_by_side');
-                    setOverlapAlign(false);
-                  }}
-                  title="像素画笔模式：画笔、油漆桶、选区剪切复制、透明度微调"
-                  className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
-                    tool === 'brush' ? 'bg-emerald-500/30 font-medium text-emerald-200' : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <Paintbrush className="h-3.5 w-3.5" /> 画笔
-                </button>
-              </div>
-
+          <div className="flex shrink-0 items-center gap-1">
+            {viewMode !== 'uv_cards' && (
               <div className="flex items-center gap-0.5 rounded-md bg-[#0d1017] px-1 py-0.5">
                 <button
                   onClick={() => zoomAroundPoint(zoom / 1.25)}
-                  className="p-1 text-slate-400 hover:text-white"
+                  className="p-1 text-slate-400 active:text-white"
                   title="缩小"
                 >
                   <ZoomOut className="h-3.5 w-3.5" />
                 </button>
-                <span className="w-11 text-center font-mono text-[11px] text-slate-200">
+                <span className="w-9 text-center font-mono text-[10px] text-slate-200">
                   {Math.round(zoom * 100)}%
                 </span>
                 <button
                   onClick={() => zoomAroundPoint(zoom * 1.25)}
-                  className="p-1 text-slate-400 hover:text-white"
+                  className="p-1 text-slate-400 active:text-white"
                   title="放大"
                 >
                   <ZoomIn className="h-3.5 w-3.5" />
                 </button>
                 <button
-                  onClick={() => {
-                    setZoom(2);
-                    setPan({ x: 24, y: 24 });
-                  }}
-                  className="p-1 text-slate-400 hover:text-amber-300"
-                  title="重置缩放与位置"
+                  onClick={() => fitCanvasToViewport()}
+                  className="p-1 text-slate-400 active:text-amber-300"
+                  title="适配屏幕"
                 >
                   <RotateCcw className="h-3 w-3" />
                 </button>
               </div>
-            </>
-          )}
+            )}
+
+            <button
+              onClick={() => {
+                setMobileViewOpen((v) => !v);
+                setMobileBrushOptsOpen(false);
+              }}
+              className={`flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium ${
+                mobileViewOpen || viewMode !== 'side_by_side'
+                  ? 'border-amber-500/60 bg-amber-500/20 text-amber-200'
+                  : 'border-slate-700 bg-[#0d1017] text-slate-300'
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              视图
+            </button>
+          </div>
+        </div>
+
+        {/* Full bar on desktop; collapsible view/backdrop/exposure drawer on mobile */}
+        <div
+          className={`${
+            mobileViewOpen ? 'mt-2 flex border-t border-slate-800/80 pt-2' : 'hidden'
+          } flex-wrap items-center justify-between gap-2 lg:mt-0 lg:flex lg:border-t-0 lg:pt-0`}
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-0.5 rounded-lg bg-[#0d1017] p-0.5">
+              <button
+                onClick={() => {
+                  setViewMode('side_by_side');
+                  setMobileViewOpen(false);
+                }}
+                className={`flex items-center gap-1 rounded-md px-2 py-1 transition sm:px-2.5 ${
+                  viewMode === 'side_by_side' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Columns2 className="h-3.5 w-3.5" /> 并排对比
+              </button>
+              <button
+                onClick={() => {
+                  setViewMode('diff_overlay');
+                  setMobileViewOpen(false);
+                }}
+                className={`flex items-center gap-1 rounded-md px-2 py-1 transition sm:px-2.5 ${
+                  viewMode === 'diff_overlay' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5" /> 差异高亮
+              </button>
+              <button
+                onClick={() => {
+                  setViewMode('uv_cards');
+                  setMobileViewOpen(false);
+                }}
+                className={`flex items-center gap-1 rounded-md px-2 py-1 transition sm:px-2.5 ${
+                  viewMode === 'uv_cards' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Monitor className="h-3.5 w-3.5" /> 游戏内 / UV ({effectiveSlices.length})
+              </button>
+              <button
+                onClick={() => {
+                  setViewMode('model_3d');
+                  setMobileViewOpen(false);
+                }}
+                className={`flex items-center gap-1 rounded-md px-2 py-1 transition sm:px-2.5 ${
+                  viewMode === 'model_3d' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Box className="h-3.5 w-3.5" /> 3D 模型
+              </button>
+            </div>
+
+            {viewMode === 'side_by_side' && locUrl && (
+              <button
+                onClick={() => setOverlapAlign((v) => !v)}
+                title="临时将原图与汉化图重叠，检查是否像素级对齐；再次点击恢复并排"
+                className={`flex items-center gap-1 rounded-md border px-2.5 py-1 font-medium transition ${
+                  overlapAlign
+                    ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                    : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
+                }`}
+              >
+                <Layers2 className="h-3.5 w-3.5" />
+                {overlapAlign ? '已重叠（点此恢复并排）' : '重叠对齐'}
+              </button>
+            )}
+
+            <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0d1017] px-2 py-1 text-[11px] text-slate-400">
+              <ImageIcon className="h-3.5 w-3.5 text-amber-400" />
+              <span>底色/底图:</span>
+              <select
+                value={backdropChoice}
+                onChange={(e) => setBackdropChoice(e.target.value)}
+                className="max-w-[140px] bg-transparent text-slate-200 outline-none"
+              >
+                <option value="auto" className="bg-[#141722]">
+                  {texture.backdrop_texture_id ? '自动关联底图' : '透明棋盘格'}
+                </option>
+                <option value="none" className="bg-[#141722]">
+                  透明棋盘格
+                </option>
+                <option value="color_dark" className="bg-[#141722]">
+                  深紫图鉴底 (#331546)
+                </option>
+                <option value="color_parchment" className="bg-[#141722]">
+                  羊皮纸底 (#E3CFA7)
+                </option>
+                {backdropCandidates.map((t) => (
+                  <option key={t.id} value={t.id} className="bg-[#141722]">
+                    {t.pack_rel_path.split('/').slice(-2).join('/')}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {showNonInGameExposure && (
+              <div
+                title={
+                  autoExposureInfo.isLowAlpha
+                    ? `检测到低透明度贴图（中位 α=${autoExposureInfo.medianAlpha}），仅调整预览曝光，画笔与保存始终写入真实透明度`
+                    : '非游戏内预览曝光补偿（不影响原图与保存的真实像素/透明度）'
+                }
+                className={`flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] ${
+                  Math.abs(effectiveExposure - 1) >= 0.01
+                    ? 'border-amber-500/50 bg-amber-950/30 text-amber-200'
+                    : 'border-slate-800 bg-[#0d1017] text-slate-400'
+                }`}
+              >
+                <Sun className="h-3.5 w-3.5 text-amber-400" />
+                <span>曝光:</span>
+                <button
+                  onClick={() => setExposureMode('auto')}
+                  className={`rounded px-1.5 py-0.5 text-[10px] ${
+                    exposureMode === 'auto'
+                      ? 'bg-amber-500 font-semibold text-slate-950'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  自动{autoExposureInfo.isLowAlpha ? ` ${autoExposureInfo.autoGain.toFixed(1)}×` : ''}
+                </button>
+                <button
+                  onClick={() => {
+                    setExposureMode('manual');
+                    setManualExposure(1);
+                  }}
+                  title="恢复原始透明度与亮度 (1.0×)，同步查看画笔真实透明度效果"
+                  className={`rounded px-1.5 py-0.5 text-[10px] ${
+                    Math.abs(effectiveExposure - 1) < 0.01 && exposureMode === 'manual'
+                      ? 'bg-emerald-500 font-semibold text-slate-950'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  原透明度
+                </button>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={8}
+                  step={0.1}
+                  value={effectiveExposure}
+                  onChange={(e) => {
+                    setExposureMode('manual');
+                    setManualExposure(parseFloat(e.target.value));
+                  }}
+                  className="w-16 accent-amber-400"
+                />
+                <span className="w-8 text-right font-mono text-[10px] text-amber-300">
+                  {effectiveExposure.toFixed(1)}×
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Right tools (desktop; mobile uses compact bar above) */}
+          <div className="hidden flex-wrap items-center gap-1.5 lg:flex">
+            {viewMode === 'side_by_side' && overlapAlign && (
+              <label className="flex items-center gap-1 text-[11px] text-cyan-300">
+                叠层
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={overlapOpacity}
+                  onChange={(e) => setOverlapOpacity(parseFloat(e.target.value))}
+                  className="w-16 accent-cyan-400"
+                />
+              </label>
+            )}
+
+            {viewMode === 'diff_overlay' && (
+              <label className="flex items-center gap-1 text-[11px] text-slate-400">
+                差异
+                <input
+                  type="range"
+                  min={0.1}
+                  max={1}
+                  step={0.1}
+                  value={diffOpacity}
+                  onChange={(e) => setDiffOpacity(parseFloat(e.target.value))}
+                  className="w-16 accent-amber-500"
+                />
+              </label>
+            )}
+
+            {viewMode !== 'uv_cards' && (
+              <>
+                <div className="flex items-center gap-0.5 rounded-md bg-[#0d1017] p-0.5">
+                  <button
+                    onClick={() => setTool('pan')}
+                    title="拖动平移画布（滚轮以鼠标为中心缩放）"
+                    className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
+                      tool === 'pan' ? 'bg-slate-700 font-medium text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Hand className="h-3.5 w-3.5" /> 拖动
+                  </button>
+                  <button
+                    onClick={() => setTool('annotate')}
+                    title="点击或拉框添加批注发给 AI 返修"
+                    className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
+                      tool === 'annotate' ? 'bg-rose-500/30 font-medium text-rose-200' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Crosshair className="h-3.5 w-3.5" /> 批注
+                  </button>
+                  <button
+                    onClick={() => {
+                      setTool('brush');
+                      if (viewMode === 'diff_overlay') setViewMode('side_by_side');
+                      setOverlapAlign(false);
+                    }}
+                    title="像素画笔模式：画笔、油漆桶、选区剪切复制、透明度微调"
+                    className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
+                      tool === 'brush' ? 'bg-emerald-500/30 font-medium text-emerald-200' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Paintbrush className="h-3.5 w-3.5" /> 画笔
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-0.5 rounded-md bg-[#0d1017] px-1 py-0.5">
+                  <button
+                    onClick={() => zoomAroundPoint(zoom / 1.25)}
+                    className="p-1 text-slate-400 hover:text-white"
+                    title="缩小"
+                  >
+                    <ZoomOut className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="w-11 text-center font-mono text-[11px] text-slate-200">
+                    {Math.round(zoom * 100)}%
+                  </span>
+                  <button
+                    onClick={() => zoomAroundPoint(zoom * 1.25)}
+                    className="p-1 text-slate-400 hover:text-white"
+                    title="放大"
+                  >
+                    <ZoomIn className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    onClick={() => {
+                      setZoom(2);
+                      setPan({ x: 24, y: 24 });
+                    }}
+                    className="p-1 text-slate-400 hover:text-amber-300"
+                    title="重置缩放与位置"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
         </div>
       </div>
 
       {/* Pixel Brush Sub-Toolbar */}
       {tool === 'brush' && viewMode !== 'uv_cards' && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-950/25 px-4 py-1.5 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 rounded bg-[#0d1017] p-0.5">
+        <div className="border-b border-emerald-500/30 bg-emerald-950/25 px-2 py-1.5 text-xs lg:px-4">
+          {/* Primary row: sub-tools + mobile params toggle + undo/redo/save */}
+          <div className="flex items-center justify-between gap-1.5 overflow-x-auto lg:flex-wrap lg:overflow-visible">
+            <div className="flex shrink-0 items-center gap-1 lg:flex-wrap lg:gap-2">
+              <div className="flex shrink-0 items-center gap-0.5 rounded bg-[#0d1017] p-0.5 sm:gap-1">
+                <button
+                  onClick={() => selectSubTool('pencil')}
+                  className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] ${
+                    brushTool === 'pencil' ? 'bg-emerald-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Paintbrush className="h-3 w-3" /> 画笔
+                </button>
+                <button
+                  onClick={() => selectSubTool('bucket')}
+                  title="油漆桶：按当前颜色与透明度填充连续同色区域"
+                  className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] ${
+                    brushTool === 'bucket' ? 'bg-cyan-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <PaintBucket className="h-3 w-3" /> <span className="hidden sm:inline">油漆</span>桶
+                </button>
+                <button
+                  onClick={() => selectSubTool('eraser')}
+                  className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] ${
+                    brushTool === 'eraser' ? 'bg-rose-500 font-semibold text-white' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Eraser className="h-3 w-3" /> 橡皮
+                </button>
+                <button
+                  onClick={() => selectSubTool('eyedropper')}
+                  title="点击原图或画布任意像素吸取真实颜色与透明度"
+                  className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] ${
+                    brushTool === 'eyedropper' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Pipette className="h-3 w-3" /> 吸管
+                </button>
+                <button
+                  onClick={() => selectSubTool('select')}
+                  title="框选区域（支持在右侧画布剪切/复制，或在左侧原图框选复制）"
+                  className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] ${
+                    brushTool === 'select' ? 'bg-sky-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <SquareDashed className="h-3 w-3" /> 选区
+                </button>
+                <button
+                  onClick={() => selectSubTool('text')}
+                  title="1-bit 像素文字工具：用本地像素字体添加清晰中文，可拖动与微调位置"
+                  className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] ${
+                    brushTool === 'text' ? 'bg-violet-500 font-semibold text-white' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Type className="h-3 w-3" /> 文字
+                </button>
+              </div>
+
+              {/* Mobile quick smart-erase button when select tool is active */}
+              {brushTool === 'select' && (
+                <button
+                  onClick={handleSmartEraseSelection}
+                  className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-amber-500/25 px-2 py-1 text-[11px] font-medium text-amber-200 lg:hidden"
+                >
+                  <Sparkles className="h-3 w-3" /> 擦除
+                </button>
+              )}
+
+              {/* Mobile color-dot + params toggle */}
               <button
-                onClick={() => selectSubTool('pencil')}
-                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
-                  brushTool === 'pencil' ? 'bg-emerald-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
+                onClick={() => {
+                  setMobileBrushOptsOpen((v) => !v);
+                  setMobileViewOpen(false);
+                }}
+                className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-2 py-1 text-[11px] font-medium lg:hidden ${
+                  mobileBrushOptsOpen
+                    ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+                    : 'border-slate-700 bg-[#0d1017] text-slate-200'
                 }`}
               >
-                <Paintbrush className="h-3 w-3" /> 画笔
-              </button>
-              <button
-                onClick={() => selectSubTool('bucket')}
-                title="油漆桶：按当前颜色与透明度填充连续同色区域"
-                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
-                  brushTool === 'bucket' ? 'bg-cyan-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <PaintBucket className="h-3 w-3" /> 油漆桶
-              </button>
-              <button
-                onClick={() => selectSubTool('eraser')}
-                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
-                  brushTool === 'eraser' ? 'bg-rose-500 font-semibold text-white' : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <Eraser className="h-3 w-3" /> 橡皮
-              </button>
-              <button
-                onClick={() => selectSubTool('eyedropper')}
-                title="点击原图或画布任意像素吸取真实颜色与透明度"
-                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
-                  brushTool === 'eyedropper' ? 'bg-amber-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <Pipette className="h-3 w-3" /> 吸管
-              </button>
-              <button
-                onClick={() => selectSubTool('select')}
-                title="框选区域（支持在右侧画布剪切/复制，或在左侧原图框选复制）"
-                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
-                  brushTool === 'select' ? 'bg-sky-500 font-semibold text-slate-950' : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <SquareDashed className="h-3 w-3" /> 选区
-              </button>
-              <button
-                onClick={() => selectSubTool('text')}
-                title="1-bit 像素文字工具：用本地像素字体添加清晰中文，可拖动与微调位置"
-                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
-                  brushTool === 'text' ? 'bg-violet-500 font-semibold text-white' : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <Type className="h-3 w-3" /> 文字
+                <span
+                  className="h-3 w-3 rounded-xs border border-white/60"
+                  style={{ backgroundColor: brushColor }}
+                />
+                {brushSize}px
               </button>
             </div>
 
-            {/* Cut / Copy / Paste actions */}
-            <div className="flex items-center gap-1 rounded bg-[#0d1017] p-0.5">
+            <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+              {brushHint && <span className="hidden text-[11px] text-amber-300 lg:inline">{brushHint}</span>}
+              <button
+                onClick={handleUndo}
+                disabled={historyMeta.undo === 0 && !floatingPaste}
+                title="撤销 (Ctrl+Z)"
+                className="rounded bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 disabled:opacity-30"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                onClick={handleRedo}
+                disabled={historyMeta.redo === 0}
+                title="重做 (Ctrl+Y)"
+                className="rounded bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 disabled:opacity-30"
+              >
+                <Redo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                onClick={handleSaveBrush}
+                disabled={!brushDirty || savingBrush}
+                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40 lg:px-3"
+              >
+                {savingBrush ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                <span className="lg:hidden">保存</span>
+                <span className="hidden lg:inline">保存微调为新版本</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Secondary brush options: always visible on desktop, collapsible drawer on mobile */}
+          <div
+            className={`${
+              mobileBrushOptsOpen ? 'mt-2 flex border-t border-emerald-500/20 pt-2' : 'hidden'
+            } flex-wrap items-center gap-2 lg:mt-1.5 lg:flex lg:border-t-0 lg:pt-0`}
+          >
+            {/* Cut / Copy / Paste / Smart Erase actions */}
+            <div className="flex flex-wrap items-center gap-1 rounded bg-[#0d1017] p-0.5">
               <button
                 onClick={handleCutSelection}
                 title="剪切选区 (Ctrl+X)"
@@ -2164,154 +2406,145 @@ export function PreviewCanvas({
               {brushSoloCanvas ? '显示左侧原图参照' : '仅看画布'}
             </button>
           </div>
-
-          <div className="flex items-center gap-1.5">
-            {brushHint && <span className="text-[11px] text-amber-300">{brushHint}</span>}
-            <button
-              onClick={handleUndo}
-              disabled={historyMeta.undo === 0 && !floatingPaste}
-              title="撤销 (Ctrl+Z)"
-              className="rounded bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 disabled:opacity-30"
-            >
-              <Undo2 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              onClick={handleRedo}
-              disabled={historyMeta.redo === 0}
-              title="重做 (Ctrl+Y)"
-              className="rounded bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 disabled:opacity-30"
-            >
-              <Redo2 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              onClick={handleSaveBrush}
-              disabled={!brushDirty || savingBrush}
-              className="flex items-center gap-1 rounded-md bg-emerald-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
-            >
-              {savingBrush ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-              保存微调为新版本
-            </button>
-          </div>
         </div>
       )}
 
       {/* 1-Bit Pixel Text Tool Bar */}
       {tool === 'brush' && brushTool === 'text' && viewMode !== 'uv_cards' && (
-        <div className="flex flex-wrap items-center gap-2 border-b border-violet-500/35 bg-violet-950/25 px-4 py-1.5 text-xs">
-          <div className="flex min-w-[220px] flex-1 items-center gap-1.5">
-            <Type className="h-3.5 w-3.5 shrink-0 text-violet-300" />
-            <textarea
-              ref={textInputRef}
-              rows={1}
-              value={textDraft}
-              onChange={(e) => setTextDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  void placeTextOnCanvas();
-                }
-              }}
-              placeholder="输入中文（Shift+Enter 换行，Enter 生成并放到画布；或直接点画布目标位置）"
-              className="min-w-[200px] flex-1 resize-none rounded border border-violet-500/40 bg-[#0d1017] px-2 py-1 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-violet-400"
-            />
-          </div>
-
-          <select
-            value={textFont}
-            onChange={(e) => setTextFont(e.target.value)}
-            title="选择本地安装的 1-bit 像素字体"
-            className="max-w-[160px] rounded border border-slate-700 bg-[#0d1017] px-2 py-1 text-[11px] text-slate-200 outline-none"
-          >
-            <option value="">自动匹配字体</option>
-            {installedFonts.map((fn) => (
-              <option key={fn} value={fn}>
-                {fn}
-              </option>
-            ))}
-          </select>
-
-          <div className="flex items-center gap-1 text-[11px] text-slate-300">
-            <span className="text-slate-400">字号:</span>
-            <select
-              value={textSize}
-              onChange={(e) => {
-                const sz = parseInt(e.target.value, 10) || 10;
-                setTextSize(sz);
-                setTextLineHeight(sz + 1);
-              }}
-              className="rounded border border-slate-700 bg-[#0d1017] px-1.5 py-0.5 font-mono text-[11px] text-amber-300 outline-none"
-            >
-              {[8, 10, 12, 14, 16, 20, 24, 32].map((sz) => (
-                <option key={sz} value={sz}>
-                  {sz}px
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="flex items-center gap-1 text-[11px] text-slate-300">
-            <span className="text-slate-400">行距:</span>
-            <input
-              type="number"
-              min={6}
-              max={64}
-              value={textLineHeight}
-              onChange={(e) => setTextLineHeight(Math.max(6, parseInt(e.target.value, 10) || textSize + 1))}
-              className="w-12 rounded border border-slate-700 bg-[#0d1017] px-1.5 py-0.5 font-mono text-[11px] text-slate-200 outline-none"
-            />
-          </div>
-
-          <div className="flex items-center gap-0.5 rounded bg-[#0d1017] p-0.5 text-[10px]">
-            {(['left', 'center', 'right'] as const).map((al) => (
-              <button
-                key={al}
-                onClick={() => setTextAlign(al)}
-                className={`rounded px-1.5 py-0.5 ${
-                  textAlign === al ? 'bg-violet-500 font-semibold text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {al === 'left' ? '左' : al === 'center' ? '中' : '右'}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex items-center gap-1.5 rounded bg-[#0d1017] px-2 py-0.5 text-[11px] text-slate-300">
-            <label className="flex cursor-pointer items-center gap-1">
-              <input
-                type="checkbox"
-                checked={textShadow}
-                onChange={(e) => setTextShadow(e.target.checked)}
-                className="accent-violet-400"
+        <div className="border-b border-violet-500/35 bg-violet-950/25 px-2 py-1.5 text-xs lg:px-4">
+          <div className="flex flex-wrap items-center gap-1.5 lg:gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <Type className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+              <textarea
+                ref={textInputRef}
+                rows={1}
+                value={textDraft}
+                onChange={(e) => setTextDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void placeTextOnCanvas();
+                  }
+                }}
+                placeholder="输入中文，点「放到画布」或直接点画布位置"
+                className="min-w-0 flex-1 resize-none rounded border border-violet-500/40 bg-[#0d1017] px-2 py-1 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-violet-400"
               />
-              阴影
-            </label>
-            {textShadow && (
-              <>
-                <input
-                  type="color"
-                  value={textShadowColor}
-                  onChange={(e) => setTextShadowColor(e.target.value.toUpperCase())}
-                  className="h-4 w-5 cursor-pointer rounded border border-slate-600 bg-transparent"
-                />
-                <button
-                  onClick={() => setTextShadowDir((d) => (d === 'bl' ? 'br' : 'bl'))}
-                  title="切换阴影偏移方向：左下 (-1,+1) / 右下 (+1,+1)"
-                  className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-200 hover:bg-slate-700"
-                >
-                  {textShadowDir === 'bl' ? '左下' : '右下'}
-                </button>
-              </>
-            )}
-          </div>
+            </div>
 
-          <button
-            onClick={() => void placeTextOnCanvas()}
-            disabled={renderingText || !textDraft.trim()}
-            className="flex items-center gap-1 rounded-md bg-violet-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-violet-400 disabled:opacity-40"
-          >
-            {renderingText ? <Loader2 className="h-3 w-3 animate-spin" /> : <Type className="h-3 w-3" />}
-            {floatingPaste ? '更新文字' : '放到画布'}
-          </button>
+            <button
+              onClick={() => setMobileTextOptsOpen((v) => !v)}
+              className={`shrink-0 rounded border px-2 py-1 text-[11px] lg:hidden ${
+                mobileTextOptsOpen
+                  ? 'border-violet-400 bg-violet-500/20 text-violet-200'
+                  : 'border-slate-700 bg-[#0d1017] text-slate-300'
+              }`}
+            >
+              {textSize}px ▾
+            </button>
+
+            <div
+              className={`${
+                mobileTextOptsOpen ? 'flex w-full pt-1' : 'hidden'
+              } flex-wrap items-center gap-1.5 lg:flex lg:w-auto lg:gap-2 lg:pt-0`}
+            >
+              <select
+                value={textFont}
+                onChange={(e) => setTextFont(e.target.value)}
+                title="选择本地安装的 1-bit 像素字体"
+                className="max-w-[160px] rounded border border-slate-700 bg-[#0d1017] px-2 py-1 text-[11px] text-slate-200 outline-none"
+              >
+                <option value="">自动匹配字体</option>
+                {installedFonts.map((fn) => (
+                  <option key={fn} value={fn}>
+                    {fn}
+                  </option>
+                ))}
+              </select>
+
+              <div className="flex items-center gap-1 text-[11px] text-slate-300">
+                <span className="text-slate-400">字号:</span>
+                <select
+                  value={textSize}
+                  onChange={(e) => {
+                    const sz = parseInt(e.target.value, 10) || 10;
+                    setTextSize(sz);
+                    setTextLineHeight(sz + 1);
+                  }}
+                  className="rounded border border-slate-700 bg-[#0d1017] px-1.5 py-0.5 font-mono text-[11px] text-amber-300 outline-none"
+                >
+                  {[8, 10, 12, 14, 16, 20, 24, 32].map((sz) => (
+                    <option key={sz} value={sz}>
+                      {sz}px
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1 text-[11px] text-slate-300">
+                <span className="text-slate-400">行距:</span>
+                <input
+                  type="number"
+                  min={6}
+                  max={64}
+                  value={textLineHeight}
+                  onChange={(e) => setTextLineHeight(Math.max(6, parseInt(e.target.value, 10) || textSize + 1))}
+                  className="w-12 rounded border border-slate-700 bg-[#0d1017] px-1.5 py-0.5 font-mono text-[11px] text-slate-200 outline-none"
+                />
+              </div>
+
+              <div className="flex items-center gap-0.5 rounded bg-[#0d1017] p-0.5 text-[10px]">
+                {(['left', 'center', 'right'] as const).map((al) => (
+                  <button
+                    key={al}
+                    onClick={() => setTextAlign(al)}
+                    className={`rounded px-1.5 py-0.5 ${
+                      textAlign === al ? 'bg-violet-500 font-semibold text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {al === 'left' ? '左' : al === 'center' ? '中' : '右'}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1.5 rounded bg-[#0d1017] px-2 py-0.5 text-[11px] text-slate-300">
+                <label className="flex cursor-pointer items-center gap-1">
+                  <input
+                    type="checkbox"
+                    checked={textShadow}
+                    onChange={(e) => setTextShadow(e.target.checked)}
+                    className="accent-violet-400"
+                  />
+                  阴影
+                </label>
+                {textShadow && (
+                  <>
+                    <input
+                      type="color"
+                      value={textShadowColor}
+                      onChange={(e) => setTextShadowColor(e.target.value.toUpperCase())}
+                      className="h-4 w-5 cursor-pointer rounded border border-slate-600 bg-transparent"
+                    />
+                    <button
+                      onClick={() => setTextShadowDir((d) => (d === 'bl' ? 'br' : 'bl'))}
+                      title="切换阴影偏移方向：左下 (-1,+1) / 右下 (+1,+1)"
+                      className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-200 hover:bg-slate-700"
+                    >
+                      {textShadowDir === 'bl' ? '左下' : '右下'}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <button
+              onClick={() => void placeTextOnCanvas()}
+              disabled={renderingText || !textDraft.trim()}
+              className="flex shrink-0 items-center gap-1 rounded-md bg-violet-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-violet-400 disabled:opacity-40"
+            >
+              {renderingText ? <Loader2 className="h-3 w-3 animate-spin" /> : <Type className="h-3 w-3" />}
+              {floatingPaste ? '更新' : '放到画布'}
+            </button>
+          </div>
         </div>
       )}
 
@@ -2532,14 +2765,76 @@ export function PreviewCanvas({
               </div>
             )}
           </div>
+
+          {/* Mobile floating hint toast (doesn't push canvas down) */}
+          {tool === 'brush' && brushHint && (
+            <div className="pointer-events-none absolute top-2 left-1/2 z-40 max-w-[92%] -translate-x-1/2 truncate rounded-full border border-amber-500/40 bg-[#141722]/95 px-3 py-1 text-[11px] text-amber-200 shadow-lg lg:hidden">
+              {brushHint}
+            </div>
+          )}
+
+          {/* Floating 1px nudge + commit bar for floating paste/text (great for mobile without arrow keys) */}
+          {tool === 'brush' && floatingPaste && (
+            <div
+              onMouseDown={(e) => e.stopPropagation()}
+              onTouchStart={(e) => e.stopPropagation()}
+              className="absolute bottom-2 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1 rounded-full border border-amber-500/50 bg-[#141722]/95 px-2.5 py-1.5 text-xs shadow-2xl backdrop-blur-xs"
+            >
+              <button
+                onClick={() => setFloatingPaste((p) => (p ? { ...p, x: p.x - 1 } : null))}
+                className="rounded-full bg-slate-800 p-1.5 text-slate-200 active:bg-slate-600"
+                title="左移 1px"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+              </button>
+              <button
+                onClick={() => setFloatingPaste((p) => (p ? { ...p, y: p.y - 1 } : null))}
+                className="rounded-full bg-slate-800 p-1.5 text-slate-200 active:bg-slate-600"
+                title="上移 1px"
+              >
+                <ArrowUp className="h-3.5 w-3.5" />
+              </button>
+              <button
+                onClick={() => setFloatingPaste((p) => (p ? { ...p, y: p.y + 1 } : null))}
+                className="rounded-full bg-slate-800 p-1.5 text-slate-200 active:bg-slate-600"
+                title="下移 1px"
+              >
+                <ArrowDown className="h-3.5 w-3.5" />
+              </button>
+              <button
+                onClick={() => setFloatingPaste((p) => (p ? { ...p, x: p.x + 1 } : null))}
+                className="rounded-full bg-slate-800 p-1.5 text-slate-200 active:bg-slate-600"
+                title="右移 1px"
+              >
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+              <div className="mx-0.5 h-4 w-px bg-slate-700" />
+              <button
+                onClick={commitFloatingPaste}
+                className="flex items-center gap-1 whitespace-nowrap rounded-full bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 active:bg-amber-400"
+              >
+                <Check className="h-3.5 w-3.5" /> 落定
+              </button>
+              <button
+                onClick={() => {
+                  setFloatingPaste(null);
+                  syncDisplayCanvas(null);
+                }}
+                className="rounded-full bg-slate-700 p-1.5 text-slate-200 active:bg-slate-600"
+                title="取消"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       )}
 
-      {/* Bottom status strip */}
-      <div className="flex items-center justify-between border-t border-slate-800 bg-[#12151f] px-4 py-1.5 font-mono text-[11px] text-slate-400">
+      {/* Bottom status strip (desktop only; hidden on mobile to maximize canvas height) */}
+      <div className="hidden items-center justify-between border-t border-slate-800 bg-[#12151f] px-4 py-1.5 font-mono text-[11px] text-slate-400 lg:flex">
         <span className="truncate">{texture.pack_rel_path}</span>
         <div className="flex items-center gap-4">
-          <span className="hidden text-slate-500 sm:inline">滚轮以鼠标为中心缩放 · Ctrl+左键 / 空格 / 中键拖动</span>
+          <span className="text-slate-500">滚轮以鼠标为中心缩放 · Ctrl+左键 / 空格 / 中键拖动</span>
           <span>尺寸: {texture.width}×{texture.height}</span>
           <span>坐标: {cursorPx ? `(${cursorPx.x}, ${cursorPx.y})` : '—'}</span>
         </div>

@@ -274,8 +274,8 @@ export default function App() {
   return (
     <div className="flex h-[100dvh] flex-col overflow-hidden bg-[#0f1117] text-slate-100">
       {/* Top Header */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#141722] px-2.5 py-1.5 lg:h-12 lg:flex-nowrap lg:px-4 lg:py-0">
-        <div className="flex min-w-0 items-center gap-2 lg:gap-3">
+      <header className="flex h-11 shrink-0 items-center justify-between gap-1.5 overflow-x-auto border-b border-slate-800 bg-[#141722] px-2 lg:h-12 lg:overflow-visible lg:px-4">
+        <div className="flex shrink-0 items-center gap-1.5 lg:gap-3">
           <div className="flex shrink-0 items-center gap-2">
             <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500/20 text-amber-400">
               <Package className="h-4 w-4" />
@@ -288,11 +288,11 @@ export default function App() {
           <div className="hidden h-4 w-px bg-slate-800 xl:block" />
 
           {/* Project selector */}
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1">
             <select
               value={project?.id || ''}
               onChange={(e) => e.target.value && openProject(e.target.value)}
-              className="max-w-[140px] rounded-md border border-slate-700 bg-[#0d1017] px-2 py-1 text-xs text-slate-200 outline-none focus:border-amber-500 sm:max-w-[220px]"
+              className="max-w-[105px] rounded-md border border-slate-700 bg-[#0d1017] px-1.5 py-1 text-xs text-slate-200 outline-none focus:border-amber-500 sm:max-w-[200px] sm:px-2"
             >
               {projects.length === 0 && <option value="">暂无项目 — 请导入附加包</option>}
               {projects.map((p) => (
@@ -313,7 +313,7 @@ export default function App() {
               <button
                 onClick={handleDeleteProject}
                 title="删除当前项目"
-                className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-400"
+                className="shrink-0 rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-400"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
@@ -322,7 +322,7 @@ export default function App() {
         </div>
 
         {/* Right actions */}
-        <div className="flex flex-wrap items-center gap-1.5 text-xs lg:gap-2">
+        <div className="flex shrink-0 items-center gap-1 text-xs sm:gap-1.5 lg:gap-2">
           {project && interactiveItems.length === 0 && (
             <button
               onClick={() => {
