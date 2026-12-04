@@ -319,15 +319,15 @@ export function WorkbenchPanel({
     // In refine mode, require either text or annotations
     if (mode === 'refine' && !text && annotations.length === 0) return;
 
-    const attachedAnns = mode === 'refine' && annotations.length > 0 ? [...annotations] : undefined;
+    const attachedAnns = annotations.length > 0 ? [...annotations] : undefined;
     const userMsgId = `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const assistantMsgId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const startedAt = Date.now();
 
     const displayUserText =
       text ||
-      (mode === 'refine'
-        ? `请按以上 ${attachedAnns?.length || 0} 条画布批注便签返修`
+      (attachedAnns && attachedAnns.length > 0
+        ? `请按以上 ${attachedAnns.length} 条画布批注便签处理`
         : '请完整汉化当前贴图中的所有英文文本');
 
     const userMsg: ChatMessage = {
@@ -422,7 +422,7 @@ export function WorkbenchPanel({
     (effectiveMode === 'generate' || Boolean(inputText.trim()) || annotations.length > 0);
 
   return (
-    <aside className="flex h-full w-full shrink-0 flex-col border-l border-slate-800 bg-[#131620] lg:w-96">
+    <aside className="flex h-full min-h-0 w-full shrink-0 flex-col overflow-hidden border-l border-slate-800 bg-[#131620] lg:w-96">
       {/* Top Tabs */}
       <div className="grid shrink-0 grid-cols-3 border-b border-slate-800 text-xs">
         <button
@@ -684,19 +684,29 @@ export function WorkbenchPanel({
               {/* Sticky-note annotations strip */}
               {annotations.length > 0 && (
                 <div className="border-b border-slate-800/90 px-2.5 py-2">
-                  <div className="mb-1.5 flex items-center justify-between text-[10px]">
+                  <div className="mb-1 flex items-center justify-between text-[10px]">
                     <span className="flex items-center gap-1 font-medium text-amber-300">
                       <StickyNote className="h-3 w-3" />
                       已附带画布批注便签 ({annotations.length})
                     </span>
-                    <button
-                      onClick={onClearAnnotations}
-                      className="text-slate-500 hover:text-rose-300"
-                    >
-                      清空
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSend()}
+                        disabled={!canSend}
+                        className="flex items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 font-medium text-amber-200 hover:bg-amber-500/30 disabled:opacity-40"
+                      >
+                        <Send className="h-2.5 w-2.5" /> 立即发送
+                      </button>
+                      <button
+                        onClick={onClearAnnotations}
+                        className="text-slate-500 hover:text-rose-300"
+                      >
+                        清空
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                  <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
                     {annotations.map((ann, idx) => (
                       <div
                         key={ann.id}

@@ -43,19 +43,20 @@ def _is_truncated(finish_reason: str) -> bool:
     return (finish_reason or "").strip().lower() in ("length", "max_tokens")
 
 
-class GenerateBody(BaseModel):
-    user_instruction: str = ""
-    lang_keys: list[str] | None = None
-    profile_id: str | None = None
-    auto_retry_on_error: bool = True
-
-
 class AnnotationItem(BaseModel):
     x: int
     y: int
     w: int = 16
     h: int = 16
     comment: str = Field(..., min_length=1)
+
+
+class GenerateBody(BaseModel):
+    user_instruction: str = ""
+    lang_keys: list[str] | None = None
+    profile_id: str | None = None
+    auto_retry_on_error: bool = True
+    annotations: list[AnnotationItem] = Field(default_factory=list)
 
 
 class RefineBody(BaseModel):
@@ -261,6 +262,7 @@ async def generate_localization(project_id: str, texture_id: str, body: Generate
         lang_glossary=lang_glossary,
         available_fonts=avail_fonts,
         user_instruction=body.user_instruction,
+        annotations=[a.model_dump() for a in body.annotations],
     )
 
     try:

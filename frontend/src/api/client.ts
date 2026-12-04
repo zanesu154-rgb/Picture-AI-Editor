@@ -562,7 +562,12 @@ export const api = {
   generate: (
     projectId: string,
     textureId: string,
-    body: { user_instruction: string; lang_keys?: string[]; profile_id?: string }
+    body: {
+      user_instruction: string;
+      lang_keys?: string[];
+      profile_id?: string;
+      annotations?: { x: number; y: number; w: number; h: number; comment: string }[];
+    }
   ) =>
     req<{
       ok: boolean;

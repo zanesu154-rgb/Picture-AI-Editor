@@ -245,6 +245,7 @@ def build_initial_localization_request(
     lang_glossary: list[dict[str, str]],
     available_fonts: list[str],
     user_instruction: str = "",
+    annotations: list[dict[str, Any]] | None = None,
 ) -> tuple[str, list[ImageInput]]:
     glossary_text = (
         "\n".join(
@@ -263,12 +264,30 @@ def build_initial_localization_request(
         else ""
     )
 
+    ann_list = annotations or []
+    ann_section = ""
+    if ann_list:
+        ann_lines = []
+        for idx, a in enumerate(ann_list, 1):
+            x0, y0 = int(a.get("x", 0)), int(a.get("y", 0))
+            w0, h0 = max(1, int(a.get("w", 1))), max(1, int(a.get("h", 1)))
+            x1, y1 = x0 + w0, y0 + h0
+            ann_lines.append(
+                f"{idx}. 精确像素框 `({x0}, {y0}, {x1}, {y1})`（即 x={x0}, y={y0}, w={w0}, h={h0}）：**{a.get('comment', '')}**"
+            )
+        ann_section = (
+            "\n### 用户在画布上精确框选的批注区域（最高优先级！）\n"
+            "请**严格直接使用**以下精确像素坐标 `(x0, y0, x1, y1)` 进行擦除/汉化，切勿自行偏移或盲猜其他坐标：\n"
+            + "\n".join(ann_lines)
+            + "\n"
+        )
+
     user_text = f"""请为以下 MCBE 贴图编写完整的 1-bit 像素汉化 Python 脚本：
 
 - 贴图路径：`{pack_rel_path}`
 - 图像尺寸：`{width} × {height}` px (RGBA)
 - 本地可用字体：{', '.join(available_fonts) if available_fonts else '未检测到字体'}{grid_note}
-
+{ann_section}
 ### 检测到的贴图特征（自动启发式，请结合图像核实）
 {traits_text}
 
@@ -287,10 +306,19 @@ def build_initial_localization_request(
     if grid_res:
         images.append(
             ImageInput(
-                label=f"Coordinate Reference Grid (step={grid_res[1]}px, original pixel coords on top/left rulers)",
+                label=f"Coordinate Reference Grid (step={grid_res[1]}px, zero-margin exact pixel coords)",
                 png_bytes=grid_res[0],
             )
         )
+    if ann_list:
+        with Image.open(orig_png_path) as orig_img:
+            for idx, a in enumerate(ann_list[:8], 1):
+                images.append(
+                    ImageInput(
+                        label=f"Annotation #{idx} Zoom-In Crop (red box = exact target ({a.get('x')},{a.get('y')}) {a.get('w')}x{a.get('h')}): {a.get('comment', '')}",
+                        png_bytes=_crop_with_context(orig_img, a),
+                    )
+                )
     return user_text, images
 
 

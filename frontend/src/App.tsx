@@ -152,6 +152,7 @@ export default function App() {
       const res = await api.generate(project.id, selectedTexture.id, {
         user_instruction: instruction,
         profile_id: selectedProfileId || undefined,
+        annotations: annotations.map(({ x, y, w, h, comment }) => ({ x, y, w, h, comment })),
       });
       if (!res.ok) {
         if (res.script_code) setScriptCode(res.script_code);
@@ -159,6 +160,7 @@ export default function App() {
         notify('AI 脚本执行报错，可在对话或脚本面板查看详情');
         return res;
       }
+      setAnnotations([]);
       await openProject(project.id, selectedTexture.id);
       await loadVersions(project.id, selectedTexture.id);
       if (res.version) setScriptCode(res.version.script_code);
