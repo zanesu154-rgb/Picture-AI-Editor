@@ -539,10 +539,16 @@ export function PreviewCanvas({
   const redoStackRef = useRef<ImageData[]>([]);
   const [historyMeta, setHistoryMeta] = useState({ undo: 0, redo: 0 });
 
-  // Selection, Clipboard & Floating Paste state
-  const [selection, setSelection] = useState<PixelRect | null>(null);
+  // Selection (supports multiple regions), Clipboard & Floating Paste state
+  const [selections, setSelections] = useState<PixelRect[]>([]);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
   const [selectionSource, setSelectionSource] = useState<'edit' | 'orig'>('edit');
-  const selectDragStartRef = useRef<{ x: number; y: number; source: 'edit' | 'orig' } | null>(null);
+  const selectDragStartRef = useRef<{
+    x: number;
+    y: number;
+    source: 'edit' | 'orig';
+    baseRects: PixelRect[];
+  } | null>(null);
   const clipboardRef = useRef<ImageData | null>(null);
   const [hasClipboard, setHasClipboard] = useState(false);
   const [floatingPaste, setFloatingPaste] = useState<FloatingPaste | null>(null);
@@ -668,7 +674,7 @@ export function PreviewCanvas({
     rawCanvasSourceKeyRef.current = '';
     setBackdropChoice('auto');
     setExposureMode('auto');
-    setSelection(null);
+    setSelections([]);
     setFloatingPaste(null);
     lastCommittedPtRef.current = null;
     undoStackRef.current = [];
@@ -792,7 +798,7 @@ export function PreviewCanvas({
     redoStackRef.current = [];
     setHistoryMeta({ undo: 0, redo: 0 });
     setBrushDirty(false);
-    setSelection(null);
+    setSelections([]);
     setFloatingPaste(null);
     syncDisplayCanvas(null);
   }, [tool, texture?.id, activeVersion?.id, locImgEl, origImgEl, syncDisplayCanvas]);
@@ -826,10 +832,10 @@ export function PreviewCanvas({
     if (paste.kind === 'text') {
       setTextDraft('');
       pendingTextPosRef.current = null;
-      setSelection(null);
+      setSelections([]);
       setBrushHint('文字已落定写入画布（Ctrl+Z 可撤销）；输入新文字可继续添加');
     } else {
-      setSelection({ x: paste.x, y: paste.y, w: paste.w, h: paste.h });
+      setSelections([{ x: paste.x, y: paste.y, w: paste.w, h: paste.h }]);
       setSelectionSource('edit');
     }
     setBrushDirty(true);
@@ -865,39 +871,95 @@ export function PreviewCanvas({
     syncDisplayCanvas();
   }, [syncDisplayCanvas]);
 
+  const extractRectsFromSource = useCallback(
+    (
+      rects: PixelRect[],
+      srcCtx: CanvasRenderingContext2D,
+      srcW: number,
+      srcH: number
+    ): { x: number; y: number; w: number; h: number; imageData: ImageData } | null => {
+      if (rects.length === 0) return null;
+      const ux0 = Math.max(0, Math.min(...rects.map((r) => r.x)));
+      const uy0 = Math.max(0, Math.min(...rects.map((r) => r.y)));
+      const ux1 = Math.min(srcW, Math.max(...rects.map((r) => r.x + r.w)));
+      const uy1 = Math.min(srcH, Math.max(...rects.map((r) => r.y + r.h)));
+      const uw = ux1 - ux0;
+      const uh = uy1 - uy0;
+      if (uw <= 0 || uh <= 0) return null;
+      const full = srcCtx.getImageData(ux0, uy0, uw, uh);
+      if (rects.length === 1) {
+        return { x: ux0, y: uy0, w: uw, h: uh, imageData: full };
+      }
+      const out = new ImageData(uw, uh);
+      const sd = full.data;
+      const dd = out.data;
+      for (const r of rects) {
+        const rx0 = Math.max(0, r.x - ux0);
+        const ry0 = Math.max(0, r.y - uy0);
+        const rx1 = Math.min(uw, r.x + r.w - ux0);
+        const ry1 = Math.min(uh, r.y + r.h - uy0);
+        for (let y = ry0; y < ry1; y++) {
+          for (let x = rx0; x < rx1; x++) {
+            const idx = (y * uw + x) * 4;
+            dd[idx] = sd[idx];
+            dd[idx + 1] = sd[idx + 1];
+            dd[idx + 2] = sd[idx + 2];
+            dd[idx + 3] = sd[idx + 3];
+          }
+        }
+      }
+      return { x: ux0, y: uy0, w: uw, h: uh, imageData: out };
+    },
+    []
+  );
+
   const handleCopySelection = useCallback(() => {
     if (floatingPasteRef.current) {
       const fp = floatingPasteRef.current;
       clipboardRef.current = new ImageData(new Uint8ClampedArray(fp.imageData.data), fp.w, fp.h);
       setHasClipboard(true);
-      setBrushHint(`已复制浮动选区 ${fp.w}×${fp.h}`);
+      setBrushHint(`已复制浮动图层 ${fp.w}×${fp.h}（Ctrl+V 可再次粘贴）`);
       return;
     }
-    if (!selection) {
+    if (selections.length === 0) {
       setBrushTool('select');
-      setBrushHint('请先用「选区」在画布或左侧原图上框选要复制的区域');
+      setBrushHint('请先用「选区」在画布或左侧原图上框选要复制的区域（按住 Shift 或开「+多选」可框多个）');
       return;
     }
-    const { x, y, w, h } = selection;
+    let extracted: { x: number; y: number; w: number; h: number; imageData: ImageData } | null = null;
     if (selectionSource === 'orig' && origImgEl) {
       const tmp = document.createElement('canvas');
-      tmp.width = w;
-      tmp.height = h;
+      tmp.width = origImgEl.naturalWidth || origImgEl.width;
+      tmp.height = origImgEl.naturalHeight || origImgEl.height;
       const tctx = tmp.getContext('2d', { willReadFrequently: true });
       if (!tctx) return;
-      tctx.drawImage(origImgEl, x, y, w, h, 0, 0, w, h);
-      clipboardRef.current = tctx.getImageData(0, 0, w, h);
-      setHasClipboard(true);
-      setBrushHint(`已从原图复制 ${w}×${h} 像素，按 Ctrl+V 或点「粘贴」放置`);
-      return;
+      tctx.drawImage(origImgEl, 0, 0);
+      extracted = extractRectsFromSource(selections, tctx, tmp.width, tmp.height);
+    } else {
+      const raw = rawCanvasRef.current;
+      const ctx = raw?.getContext('2d', { willReadFrequently: true });
+      if (!raw || !ctx) return;
+      extracted = extractRectsFromSource(selections, ctx, raw.width, raw.height);
     }
-    const raw = rawCanvasRef.current;
-    const ctx = raw?.getContext('2d', { willReadFrequently: true });
-    if (!raw || !ctx) return;
-    clipboardRef.current = ctx.getImageData(x, y, w, h);
+    if (!extracted) return;
+
+    clipboardRef.current = new ImageData(new Uint8ClampedArray(extracted.imageData.data), extracted.w, extracted.h);
     setHasClipboard(true);
-    setBrushHint(`已复制 ${w}×${h} 像素，按 Ctrl+V 或点「粘贴」放置`);
-  }, [selection, selectionSource, origImgEl]);
+
+    // Immediately spawn a visible movable floating copy right in place!
+    const nextPaste: FloatingPaste = {
+      x: extracted.x,
+      y: extracted.y,
+      w: extracted.w,
+      h: extracted.h,
+      imageData: extracted.imageData,
+    };
+    setBrushTool('select');
+    setSelections([]);
+    setFloatingPaste(nextPaste);
+    syncDisplayCanvas(nextPaste);
+    setBrushHint(`已在原处复制出浮动图层 (${extracted.w}×${extracted.h})，直接拖动移动 / 方向键微调 / Enter 落定`);
+  }, [selections, selectionSource, origImgEl, extractRectsFromSource, syncDisplayCanvas]);
 
   const handleCutSelection = useCallback(() => {
     if (floatingPasteRef.current) {
@@ -906,30 +968,46 @@ export function PreviewCanvas({
       setHasClipboard(true);
       setFloatingPaste(null);
       syncDisplayCanvas(null);
-      setBrushHint(`已剪切浮动选区 ${fp.w}×${fp.h}`);
+      setBrushHint(`已剪切浮动图层 ${fp.w}×${fp.h}`);
       return;
     }
-    if (!selection) {
+    if (selections.length === 0) {
       setBrushTool('select');
-      setBrushHint('请先用「选区」在右侧画布上框选要剪切的区域');
+      setBrushHint('请先用「选区」在右侧画布上框选要剪切的区域（按住 Shift 或开「+多选」可框多个）');
       return;
     }
     if (selectionSource === 'orig') {
-      setBrushHint('左侧原图只读，无法剪切（请点「复制」后再粘贴到右侧画布）');
+      setBrushHint('左侧原图只读，无法剪切（请点「复制」后再拖动/落定到右侧画布）');
       return;
     }
     const raw = rawCanvasRef.current;
     const ctx = raw?.getContext('2d', { willReadFrequently: true });
     if (!raw || !ctx) return;
-    const { x, y, w, h } = selection;
+    const extracted = extractRectsFromSource(selections, ctx, raw.width, raw.height);
+    if (!extracted) return;
+
     pushUndoSnapshot();
-    clipboardRef.current = ctx.getImageData(x, y, w, h);
-    ctx.clearRect(x, y, w, h);
+    for (const r of selections) {
+      ctx.clearRect(r.x, r.y, r.w, r.h);
+    }
+    clipboardRef.current = new ImageData(new Uint8ClampedArray(extracted.imageData.data), extracted.w, extracted.h);
     setHasClipboard(true);
     setBrushDirty(true);
-    syncDisplayCanvas();
-    setBrushHint(`已剪切 ${w}×${h} 像素，按 Ctrl+V 或点「粘贴」放置`);
-  }, [selection, selectionSource, pushUndoSnapshot, syncDisplayCanvas]);
+
+    // Immediately lift cut pixels into a visible movable floating layer right in place!
+    const nextPaste: FloatingPaste = {
+      x: extracted.x,
+      y: extracted.y,
+      w: extracted.w,
+      h: extracted.h,
+      imageData: extracted.imageData,
+    };
+    setBrushTool('select');
+    setSelections([]);
+    setFloatingPaste(nextPaste);
+    syncDisplayCanvas(nextPaste);
+    setBrushHint(`已在原处剪切出浮动图层 (${extracted.w}×${extracted.h})，拖动到新位置 / Enter 落定 / Delete 丢弃`);
+  }, [selections, selectionSource, extractRectsFromSource, pushUndoSnapshot, syncDisplayCanvas]);
 
   const handlePasteClipboard = useCallback(() => {
     const clip = clipboardRef.current;
@@ -940,39 +1018,44 @@ export function PreviewCanvas({
     if (floatingPasteRef.current) {
       commitFloatingPaste();
     }
-    const startX = selection ? Math.max(0, Math.min(texture.width - clip.width, selection.x)) : 4;
-    const startY = selection ? Math.max(0, Math.min(texture.height - clip.height, selection.y)) : 4;
+    const anchor = selections[0];
+    const startX = anchor ? Math.max(0, Math.min(texture.width - clip.width, anchor.x)) : 4;
+    const startY = anchor ? Math.max(0, Math.min(texture.height - clip.height, anchor.y)) : 4;
     const copy = new ImageData(new Uint8ClampedArray(clip.data), clip.width, clip.height);
     const nextPaste: FloatingPaste = { x: startX, y: startY, w: clip.width, h: clip.height, imageData: copy };
     setBrushTool('select');
+    setSelections([]);
     setFloatingPaste(nextPaste);
-    setBrushHint('拖动选框调整位置（方向键 1px 微调），回车或点外部落定，Esc 取消');
-  }, [selection, texture, commitFloatingPaste]);
+    syncDisplayCanvas(nextPaste);
+    setBrushHint('拖动浮动框调整位置（方向键 1px 微调），回车或点外部落定，Esc 取消');
+  }, [selections, texture, commitFloatingPaste, syncDisplayCanvas]);
 
   const handleDeleteSelection = useCallback(() => {
     if (floatingPasteRef.current) {
       setFloatingPaste(null);
       syncDisplayCanvas(null);
-      setBrushHint('已取消粘贴');
+      setBrushHint('已取消/丢弃浮动图层');
       return;
     }
-    if (!selection || selectionSource !== 'edit') return;
+    if (selections.length === 0 || selectionSource !== 'edit') return;
     const raw = rawCanvasRef.current;
     const ctx = raw?.getContext('2d', { willReadFrequently: true });
     if (!raw || !ctx) return;
     pushUndoSnapshot();
-    ctx.clearRect(selection.x, selection.y, selection.w, selection.h);
+    for (const r of selections) {
+      ctx.clearRect(r.x, r.y, r.w, r.h);
+    }
     setBrushDirty(true);
     syncDisplayCanvas();
-  }, [selection, selectionSource, pushUndoSnapshot, syncDisplayCanvas]);
+  }, [selections, selectionSource, pushUndoSnapshot, syncDisplayCanvas]);
 
   const handleSmartEraseSelection = useCallback(() => {
     if (floatingPasteRef.current) {
       commitFloatingPaste();
     }
-    if (!selection) {
+    if (selections.length === 0) {
       setBrushTool('select');
-      setBrushHint('请先用「选区」在右侧画布框住要擦除的英文，再点「智能擦除」自动补底纹');
+      setBrushHint('请先用「选区」框住要擦除的英文（按住 Shift 或开「+多选」可一次框多个），再点「智能擦除」');
       return;
     }
     if (selectionSource === 'orig') {
@@ -984,16 +1067,20 @@ export function PreviewCanvas({
     if (!raw || !ctx) return;
     pushUndoSnapshot();
     const imgData = ctx.getImageData(0, 0, raw.width, raw.height);
-    const mode = smartEraseSelection(imgData, selection);
+    let lastMode: 'transparent' | 'inpaint' = 'inpaint';
+    for (const r of selections) {
+      lastMode = smartEraseSelection(imgData, r);
+    }
     ctx.putImageData(imgData, 0, 0);
     setBrushDirty(true);
     syncDisplayCanvas();
+    const countLabel = selections.length > 1 ? `${selections.length} 处选区` : `${selections[0].w}×${selections[0].h}`;
     setBrushHint(
-      mode === 'transparent'
-        ? `已清空 ${selection.w}×${selection.h} 透明区域（Ctrl+Z 可撤销）`
-        : `已智能擦除 ${selection.w}×${selection.h} 并自动补齐周围底纹（Ctrl+Z 可撤销）`
+      lastMode === 'transparent'
+        ? `已清空 ${countLabel} 透明区域（Ctrl+Z 可撤销）`
+        : `已邻近智能擦除 ${countLabel}（Ctrl+Z 可撤销）`
     );
-  }, [selection, selectionSource, commitFloatingPaste, pushUndoSnapshot, syncDisplayCanvas]);
+  }, [selections, selectionSource, commitFloatingPaste, pushUndoSnapshot, syncDisplayCanvas]);
 
   // Keyboard shortcuts (Aseprite-style pixel-art bindings)
   useEffect(() => {
@@ -1062,13 +1149,13 @@ export function PreviewCanvas({
           e.preventDefault();
           setFloatingPaste(null);
           syncDisplayCanvas(null);
-        } else if (selection) {
+        } else if (selections.length > 0) {
           e.preventDefault();
-          setSelection(null);
+          setSelections([]);
         }
         return;
       }
-      if ((e.key === 'Delete' || e.key === 'Backspace') && (floatingPasteRef.current || selection)) {
+      if ((e.key === 'Delete' || e.key === 'Backspace') && (floatingPasteRef.current || selections.length > 0)) {
         e.preventDefault();
         handleDeleteSelection();
         return;
@@ -1133,7 +1220,7 @@ export function PreviewCanvas({
     };
   }, [
     tool,
-    selection,
+    selections,
     handleUndo,
     handleRedo,
     handleCopySelection,
@@ -1487,9 +1574,11 @@ export function PreviewCanvas({
     }
 
     if (brushTool === 'select') {
-      selectDragStartRef.current = { x: pt.x, y: pt.y, source: 'edit' };
+      const append = (e.shiftKey || multiSelectMode) && selectionSource === 'edit';
+      const baseRects = append ? selections : [];
+      selectDragStartRef.current = { x: pt.x, y: pt.y, source: 'edit', baseRects };
       setSelectionSource('edit');
-      setSelection({ x: pt.x, y: pt.y, w: 1, h: 1 });
+      setSelections([...baseRects, { x: pt.x, y: pt.y, w: 1, h: 1 }]);
       return;
     }
 
@@ -1545,7 +1634,7 @@ export function PreviewCanvas({
       const y0 = Math.min(s.y, pt.y);
       const w = Math.abs(pt.x - s.x) + 1;
       const h = Math.abs(pt.y - s.y) + 1;
-      setSelection({ x: x0, y: y0, w, h });
+      setSelections([...s.baseRects, { x: x0, y: y0, w, h }]);
       return;
     }
 
@@ -1750,10 +1839,12 @@ export function PreviewCanvas({
       if (brushTool === 'eyedropper') {
         samplePixelColor('orig', pt.x, pt.y);
       } else if (brushTool === 'select') {
-        selectDragStartRef.current = { x: pt.x, y: pt.y, source: 'orig' };
+        const append = (e.shiftKey || multiSelectMode) && selectionSource === 'orig';
+        const baseRects = append ? selections : [];
+        selectDragStartRef.current = { x: pt.x, y: pt.y, source: 'orig', baseRects };
         setSelectionSource('orig');
-        setSelection({ x: pt.x, y: pt.y, w: 1, h: 1 });
-        setBrushHint('已框选原图区域，按 Ctrl+C 或点「复制」后再粘贴到右侧画布');
+        setSelections([...baseRects, { x: pt.x, y: pt.y, w: 1, h: 1 }]);
+        setBrushHint('已框选原图区域（Shift 或「+多选」可框多个），按 Ctrl+C 或点「复制」直接生成浮动层');
       } else {
         setBrushHint('左侧为只读原图（可用吸管取色或选区复制），请在右侧绿色边框的「可绘制画布」上绘制');
       }
@@ -1777,12 +1868,15 @@ export function PreviewCanvas({
     setCursorPx(pt);
     if (tool === 'brush' && selectDragStartRef.current?.source === 'orig') {
       const s = selectDragStartRef.current;
-      setSelection({
-        x: Math.min(s.x, pt.x),
-        y: Math.min(s.y, pt.y),
-        w: Math.abs(pt.x - s.x) + 1,
-        h: Math.abs(pt.y - s.y) + 1,
-      });
+      setSelections([
+        ...s.baseRects,
+        {
+          x: Math.min(s.x, pt.x),
+          y: Math.min(s.y, pt.y),
+          w: Math.abs(pt.x - s.x) + 1,
+          h: Math.abs(pt.y - s.y) + 1,
+        },
+      ]);
       return;
     }
     if (tool === 'annotate' && dragStartRef.current) {
@@ -1870,7 +1964,7 @@ export function PreviewCanvas({
     const surfaceImgEl = surfaceKind === 'orig' ? origImgEl : locImgEl || origImgEl;
     const showSelectionHere =
       tool === 'brush' &&
-      selection &&
+      selections.length > 0 &&
       !floatingPaste &&
       ((options?.isEditableCanvas && selectionSource === 'edit') ||
         (!options?.isEditableCanvas && surfaceKind === 'orig' && selectionSource === 'orig'));
@@ -2075,21 +2169,25 @@ export function PreviewCanvas({
           />
         )}
 
-        {showSelectionHere && selection && (
-          <div
-            style={{
-              left: selection.x * zoom,
-              top: selection.y * zoom,
-              width: selection.w * zoom,
-              height: selection.h * zoom,
-            }}
-            className="pointer-events-none absolute z-30 border-2 border-dashed border-sky-400 bg-sky-400/10"
-          >
-            <span className="absolute -top-5 left-0 whitespace-nowrap rounded bg-sky-600/90 px-1 py-0.5 font-mono text-[10px] text-white shadow">
-              {selection.w}×{selection.h}
-            </span>
-          </div>
-        )}
+        {showSelectionHere &&
+          selections.map((rect, idx) => (
+            <div
+              key={idx}
+              style={{
+                left: rect.x * zoom,
+                top: rect.y * zoom,
+                width: rect.w * zoom,
+                height: rect.h * zoom,
+                boxShadow: 'inset 0 0 0 1px rgba(0,0,0,0.75), 0 0 0 1px rgba(0,0,0,0.75)',
+              }}
+              className="pointer-events-none absolute z-30 border-2 border-dashed border-sky-400 bg-sky-400/12"
+            >
+              <span className="absolute -top-5 left-0 whitespace-nowrap rounded bg-sky-600/95 px-1 py-0.5 font-mono text-[10px] font-medium text-white shadow">
+                {selections.length > 1 ? `#${idx + 1} ` : ''}
+                {rect.w}×{rect.h}
+              </span>
+            </div>
+          ))}
 
         {options?.isEditableCanvas && floatingPaste && (
           <div
@@ -2098,11 +2196,18 @@ export function PreviewCanvas({
               top: floatingPaste.y * zoom,
               width: floatingPaste.w * zoom,
               height: floatingPaste.h * zoom,
+              boxShadow:
+                'inset 0 0 0 1px rgba(0,0,0,0.9), 0 0 0 2px rgba(0,0,0,0.9), 0 0 14px rgba(251,191,36,0.75)',
             }}
-            className="pointer-events-none absolute z-30 border-2 border-dashed border-amber-300 bg-amber-300/10 shadow-[0_0_10px_rgba(251,191,36,0.35)]"
+            className="pointer-events-none absolute z-30 border-2 border-amber-300 bg-amber-300/10"
           >
-            <span className="absolute -top-5 left-0 whitespace-nowrap rounded bg-amber-500 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-950 shadow">
-              粘贴 ({floatingPaste.x},{floatingPaste.y}) {floatingPaste.w}×{floatingPaste.h} · 拖动移动 / 回车落定
+            {/* 4 high-contrast corner handles so the floating copy/cut layer is unmistakable on any background */}
+            <span className="absolute -top-1.5 -left-1.5 h-2.5 w-2.5 rounded-xs border border-slate-950 bg-amber-300 shadow" />
+            <span className="absolute -top-1.5 -right-1.5 h-2.5 w-2.5 rounded-xs border border-slate-950 bg-amber-300 shadow" />
+            <span className="absolute -bottom-1.5 -left-1.5 h-2.5 w-2.5 rounded-xs border border-slate-950 bg-amber-300 shadow" />
+            <span className="absolute -right-1.5 -bottom-1.5 h-2.5 w-2.5 rounded-xs border border-slate-950 bg-amber-300 shadow" />
+            <span className="absolute -top-6 left-0 whitespace-nowrap rounded border border-slate-950/70 bg-amber-400 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-950 shadow-md">
+              浮动图层 ({floatingPaste.x},{floatingPaste.y}) {floatingPaste.w}×{floatingPaste.h} · 拖动移动 / Enter落定
             </span>
           </div>
         )}
@@ -2672,14 +2777,27 @@ export function PreviewCanvas({
                 </button>
               </div>
 
-              {/* Mobile quick smart-erase button when select tool is active */}
+              {/* Multi-select toggle (both desktop & mobile when select tool is active) + mobile quick smart-erase */}
               {brushTool === 'select' && (
-                <button
-                  onClick={handleSmartEraseSelection}
-                  className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-amber-500/25 px-2 py-1 text-[11px] font-medium text-amber-200 lg:hidden"
-                >
-                  <Sparkles className="h-3 w-3" /> 擦除
-                </button>
+                <>
+                  <button
+                    onClick={() => setMultiSelectMode((v) => !v)}
+                    title="开启后可连续框选多个区域（也可以按住 Shift 框选）；支持一次性智能擦除/复制/剪切多个区域"
+                    className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-2 py-1 text-[11px] font-medium transition ${
+                      multiSelectMode
+                        ? 'border-sky-400 bg-sky-500/25 text-sky-200'
+                        : 'border-slate-700 bg-[#0d1017] text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    +多选{selections.length > 1 ? ` (${selections.length})` : ''}
+                  </button>
+                  <button
+                    onClick={handleSmartEraseSelection}
+                    className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-amber-500/25 px-2 py-1 text-[11px] font-medium text-amber-200 lg:hidden"
+                  >
+                    <Sparkles className="h-3 w-3" /> 擦除
+                  </button>
+                </>
               )}
 
               {/* Mobile color-dot + params toggle */}
