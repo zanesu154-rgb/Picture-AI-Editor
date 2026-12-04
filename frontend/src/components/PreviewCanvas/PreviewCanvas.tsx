@@ -17,6 +17,7 @@ import {
   Layers,
   Layers2,
   Loader2,
+  Lock,
   Monitor,
   PaintBucket,
   Paintbrush,
@@ -480,9 +481,10 @@ export function PreviewCanvas({
   const [mobileBrushOptsOpen, setMobileBrushOptsOpen] = useState(false);
   const [mobileTextOptsOpen, setMobileTextOptsOpen] = useState(false);
 
-  // Side-by-side temporary overlap alignment toggle
+  // Side-by-side overlap alignment: momentary hold-to-peek + lockable editable onion-skin
   const [overlapAlign, setOverlapAlign] = useState(false);
-  const [overlapOpacity, setOverlapOpacity] = useState(0.55);
+  const [peekOverlap, setPeekOverlap] = useState(false);
+  const [overlapOpacity, setOverlapOpacity] = useState(0.45);
   const [diffOpacity, setDiffOpacity] = useState(0.8);
 
   // Backdrop layering (for transparent guidebook/UI text textures)
@@ -522,6 +524,7 @@ export function PreviewCanvas({
   const [brushDirty, setBrushDirty] = useState(false);
   const [savingBrush, setSavingBrush] = useState(false);
   const rawCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rawCanvasSourceKeyRef = useRef<string>('');
   const editCanvasRef = useRef<HTMLCanvasElement>(null);
   const isDrawingRef = useRef(false);
   const lastDrawPtRef = useRef<{ x: number; y: number } | null>(null);
@@ -655,6 +658,8 @@ export function PreviewCanvas({
     setBrushDirty(false);
     setBrushHint('');
     setOverlapAlign(false);
+    setPeekOverlap(false);
+    rawCanvasSourceKeyRef.current = '';
     setBackdropChoice('auto');
     setExposureMode('auto');
     setSelection(null);
@@ -755,11 +760,16 @@ export function PreviewCanvas({
     [effectiveExposure]
   );
 
-  // Initialize offscreen rawCanvas whenever entering brush mode or switching source image
+  // Initialize offscreen rawCanvas only when texture or saved version changes (preserve unsaved strokes across tool/view switches)
   useEffect(() => {
     if (tool !== 'brush' || !texture) return;
     const srcImg = locImgEl || origImgEl;
     if (!srcImg) return;
+    const sourceKey = `${texture.id}:${activeVersion?.id || 'orig'}:${srcImg.src}`;
+    if (rawCanvasRef.current && rawCanvasSourceKeyRef.current === sourceKey) {
+      syncDisplayCanvas();
+      return;
+    }
     if (!rawCanvasRef.current) {
       rawCanvasRef.current = document.createElement('canvas');
     }
@@ -771,6 +781,7 @@ export function PreviewCanvas({
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, raw.width, raw.height);
     ctx.drawImage(srcImg, 0, 0);
+    rawCanvasSourceKeyRef.current = sourceKey;
     undoStackRef.current = [];
     redoStackRef.current = [];
     setHistoryMeta({ undo: 0, redo: 0 });
@@ -778,13 +789,13 @@ export function PreviewCanvas({
     setSelection(null);
     setFloatingPaste(null);
     syncDisplayCanvas(null);
-  }, [tool, texture?.id, locImgEl, origImgEl]);
+  }, [tool, texture?.id, activeVersion?.id, locImgEl, origImgEl, syncDisplayCanvas]);
 
-  // Re-sync visible canvas whenever exposure, floatingPaste, or solo layout changes
+  // Re-sync visible canvas whenever exposure, floatingPaste, solo layout, viewMode, or overlap remounts <canvas>
   useEffect(() => {
     if (tool !== 'brush') return;
     syncDisplayCanvas();
-  }, [tool, effectiveExposure, floatingPaste, brushSoloCanvas, syncDisplayCanvas]);
+  }, [tool, viewMode, overlapAlign, peekOverlap, effectiveExposure, floatingPaste, brushSoloCanvas, syncDisplayCanvas]);
 
   const pushUndoSnapshot = useCallback(() => {
     const raw = rawCanvasRef.current;
@@ -994,6 +1005,10 @@ export function PreviewCanvas({
       if (e.key === 'Shift') {
         setShiftDown(true);
       }
+      if (e.code === 'Backquote' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        setPeekOverlap(true);
+        return;
+      }
       if (e.key === '#' || (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'h')) {
         if (e.shiftKey && e.key.toLowerCase() === 'h') {
           setTileGridStep((prev) => (prev === 0 ? -1 : prev === -1 ? 16 : prev === 16 ? 64 : 0));
@@ -1092,11 +1107,15 @@ export function PreviewCanvas({
       if (e.key === 'Shift') {
         setShiftDown(false);
       }
+      if (e.code === 'Backquote') {
+        setPeekOverlap(false);
+      }
     };
     const onBlur = () => {
       spaceDownRef.current = false;
       setPanModDown(false);
       setShiftDown(false);
+      setPeekOverlap(false);
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
@@ -1712,7 +1731,12 @@ export function PreviewCanvas({
   const renderInteractiveSurface = (
     imgSrc: string,
     surfaceKind: 'orig' | 'loc',
-    options?: { overlayDiff?: boolean; overlapTopSrc?: string; isEditableCanvas?: boolean }
+    options?: {
+      overlayDiff?: boolean;
+      overlapTopSrc?: string;
+      overlapOrigOverlay?: boolean;
+      isEditableCanvas?: boolean;
+    }
   ) => {
     const scaledW = Math.round(texture.width * zoom);
     const scaledH = Math.round(texture.height * zoom);
@@ -1850,6 +1874,19 @@ export function PreviewCanvas({
             imgEl={locImgEl}
             fallbackSrc={options.overlapTopSrc}
             alt="localized overlap"
+            width={scaledW}
+            height={scaledH}
+            exposureGain={effectiveExposure}
+            style={{ opacity: overlapOpacity }}
+            className="pixelated pointer-events-none absolute inset-0 z-20"
+          />
+        )}
+
+        {options?.overlapOrigOverlay && (
+          <ExposureCanvasImage
+            imgEl={origImgEl}
+            fallbackSrc={origUrl}
+            alt="original onion-skin overlay"
             width={scaledW}
             height={scaledH}
             exposureGain={effectiveExposure}
@@ -2045,7 +2082,6 @@ export function PreviewCanvas({
                 onClick={() => {
                   setTool('brush');
                   if (viewMode === 'diff_overlay') setViewMode('side_by_side');
-                  setOverlapAlign(false);
                   setBrushSoloCanvas(true);
                   setMobileViewOpen(false);
                   fitCanvasToViewport();
@@ -2160,19 +2196,53 @@ export function PreviewCanvas({
               </button>
             </div>
 
-            {viewMode === 'side_by_side' && locUrl && (
-              <button
-                onClick={() => setOverlapAlign((v) => !v)}
-                title="临时将原图与汉化图重叠，检查是否像素级对齐；再次点击恢复并排"
-                className={`flex items-center gap-1 rounded-md border px-2.5 py-1 font-medium transition ${
-                  overlapAlign
-                    ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
-                    : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
-                }`}
-              >
-                <Layers2 className="h-3.5 w-3.5" />
-                {overlapAlign ? '已重叠（点此恢复并排）' : '重叠对齐'}
-              </button>
+            {viewMode === 'side_by_side' && (locUrl || tool === 'brush') && (
+              <div className="flex items-center gap-0.5 rounded-md border border-slate-700/90 bg-[#0d1017] p-0.5">
+                <button
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    setPeekOverlap(true);
+                  }}
+                  onPointerUp={() => setPeekOverlap(false)}
+                  onPointerLeave={() => setPeekOverlap(false)}
+                  onPointerCancel={() => setPeekOverlap(false)}
+                  title="按住瞬间叠图对比，松手恢复并排（键盘也可按住反引号 ` 键）"
+                  className={`flex select-none items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition ${
+                    peekOverlap
+                      ? 'bg-cyan-500 font-semibold text-slate-950'
+                      : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                  }`}
+                >
+                  <Layers2 className="h-3.5 w-3.5" />
+                  按住叠图
+                </button>
+                <button
+                  onClick={() => setOverlapAlign((v) => !v)}
+                  title="锁定透写叠图模式：在画笔模式下可直接垫着半透明原图对正确图层绘制/对齐文字"
+                  className={`flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition ${
+                    overlapAlign
+                      ? 'bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-400/60'
+                      : 'text-slate-400 hover:bg-slate-800 hover:text-white'
+                  }`}
+                >
+                  <Lock className="h-3 w-3" />
+                  {overlapAlign ? '已锁定透写' : '透写'}
+                </button>
+                {(overlapAlign || peekOverlap) && (
+                  <label className="ml-1 flex items-center gap-1 pr-1.5 text-[10px] text-cyan-300">
+                    <span>{Math.round(overlapOpacity * 100)}%</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={overlapOpacity}
+                      onChange={(e) => setOverlapOpacity(parseFloat(e.target.value))}
+                      className="w-14 accent-cyan-400"
+                    />
+                  </label>
+                )}
+              </div>
             )}
 
             {viewMode !== 'uv_cards' && viewMode !== 'model_3d' && (() => {
@@ -2317,21 +2387,6 @@ export function PreviewCanvas({
 
           {/* Right tools (desktop; mobile uses compact bar above) */}
           <div className="hidden flex-wrap items-center gap-1.5 lg:flex">
-            {viewMode === 'side_by_side' && overlapAlign && (
-              <label className="flex items-center gap-1 text-[11px] text-cyan-300">
-                叠层
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={overlapOpacity}
-                  onChange={(e) => setOverlapOpacity(parseFloat(e.target.value))}
-                  className="w-16 accent-cyan-400"
-                />
-              </label>
-            )}
-
             {viewMode === 'diff_overlay' && (
               <label className="flex items-center gap-1 text-[11px] text-slate-400">
                 差异
@@ -2372,7 +2427,6 @@ export function PreviewCanvas({
                     onClick={() => {
                       setTool('brush');
                       if (viewMode === 'diff_overlay') setViewMode('side_by_side');
-                      setOverlapAlign(false);
                     }}
                     title="像素画笔模式：画笔、油漆桶、选区剪切复制、透明度微调"
                     className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
@@ -2980,12 +3034,19 @@ export function PreviewCanvas({
             }}
             className="inline-block"
           >
-            {viewMode === 'side_by_side' && overlapAlign && locUrl ? (
+            {viewMode === 'side_by_side' && (overlapAlign || peekOverlap) && (locUrl || tool === 'brush') ? (
               <div>
                 <div className="mb-1.5 text-xs font-medium text-cyan-300">
-                  重叠对齐模式：底层为原图，顶层为汉化结果（透明度 {Math.round(overlapOpacity * 100)}%），再次点击「重叠对齐」恢复并排
+                  {tool === 'brush'
+                    ? `透写叠图编辑模式：底层为可绘制画布（直接涂画/放字），顶层半透明原图参照 (${Math.round(overlapOpacity * 100)}%)${brushDirty ? ' · 有未保存修改' : ''}`
+                    : `重叠对齐模式：底层为原图，顶层为汉化结果（透明度 ${Math.round(overlapOpacity * 100)}%）`}
                 </div>
-                {renderInteractiveSurface(origUrl, 'orig', { overlapTopSrc: locUrl })}
+                {tool === 'brush'
+                  ? renderInteractiveSurface(locUrl || origUrl, 'loc', {
+                      isEditableCanvas: true,
+                      overlapOrigOverlay: true,
+                    })
+                  : renderInteractiveSurface(origUrl, 'orig', { overlapTopSrc: locUrl || undefined })}
               </div>
             ) : viewMode === 'side_by_side' ? (
               <div className="flex items-start gap-6">
