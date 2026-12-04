@@ -10,6 +10,7 @@ import {
   Columns2,
   Copy,
   Crosshair,
+  Download,
   Eraser,
   Grid2x2,
   Hand,
@@ -498,11 +499,16 @@ export function PreviewCanvas({
   const [tileGridStep, setTileGridStep] = useState<0 | -1 | 8 | 16 | 32 | 64 | 128>(0);
   const [shiftDown, setShiftDown] = useState(false);
 
-  // Annotation box dragging
+  // Annotation box dragging (supports 1px start + zooming while dragging)
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurr, setDragCurr] = useState<{ x: number; y: number } | null>(null);
+  const annotateSurfaceElRef = useRef<HTMLDivElement | null>(null);
+  const dragStartRef = useRef<{ x: number; y: number } | null>(null);
+  const dragCurrRef = useRef<{ x: number; y: number } | null>(null);
+  const lastAnnotateClientRef = useRef<{ x: number; y: number } | null>(null);
   const [pendingBox, setPendingBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [pendingComment, setPendingComment] = useState('');
+  const [exportingSingle, setExportingSingle] = useState(false);
 
   // Non-in-game Auto-Exposure / Alpha Boost state (display-only, never baked into saved PNG)
   const [autoExposureInfo, setAutoExposureInfo] = useState<AutoExposureInfo>({
@@ -1172,6 +1178,60 @@ export function PreviewCanvas({
     return () => vp.removeEventListener('wheel', listener);
   }, [texture?.id, viewMode]);
 
+  // Recompute annotation drag end point when zooming or panning mid-drag
+  useEffect(() => {
+    if (!dragStartRef.current || !annotateSurfaceElRef.current || !lastAnnotateClientRef.current || !texture) return;
+    const rect = annotateSurfaceElRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const { x: cx, y: cy } = lastAnnotateClientRef.current;
+    const px = Math.max(0, Math.min(texture.width - 1, Math.floor(((cx - rect.left) / rect.width) * texture.width)));
+    const py = Math.max(0, Math.min(texture.height - 1, Math.floor(((cy - rect.top) / rect.height) * texture.height)));
+    dragCurrRef.current = { x: px, y: py };
+    setDragCurr({ x: px, y: py });
+  }, [zoom, pan.x, pan.y, texture]);
+
+  // Global mousemove/mouseup while dragging an annotation box (allows zooming out or dragging past edge)
+  useEffect(() => {
+    if (!dragStart || !texture) return;
+    const onWinMove = (e: MouseEvent) => {
+      const el = annotateSurfaceElRef.current;
+      if (!el || !dragStartRef.current) return;
+      lastAnnotateClientRef.current = { x: e.clientX, y: e.clientY };
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const px = Math.max(0, Math.min(texture.width - 1, Math.floor(((e.clientX - rect.left) / rect.width) * texture.width)));
+      const py = Math.max(0, Math.min(texture.height - 1, Math.floor(((e.clientY - rect.top) / rect.height) * texture.height)));
+      const pt = { x: px, y: py };
+      dragCurrRef.current = pt;
+      setDragCurr(pt);
+      setCursorPx(pt);
+    };
+    const onWinUp = () => {
+      const start = dragStartRef.current;
+      const curr = dragCurrRef.current;
+      if (start && curr) {
+        const x = Math.min(start.x, curr.x);
+        const y = Math.min(start.y, curr.y);
+        const w = Math.max(1, Math.abs(curr.x - start.x) + 1);
+        const h = Math.max(1, Math.abs(curr.y - start.y) + 1);
+        setPendingBox({ x, y, w, h });
+        setPendingComment('');
+      }
+      dragStartRef.current = null;
+      dragCurrRef.current = null;
+      annotateSurfaceElRef.current = null;
+      lastAnnotateClientRef.current = null;
+      setDragStart(null);
+      setDragCurr(null);
+    };
+    window.addEventListener('mousemove', onWinMove);
+    window.addEventListener('mouseup', onWinUp);
+    return () => {
+      window.removeEventListener('mousemove', onWinMove);
+      window.removeEventListener('mouseup', onWinUp);
+    };
+  }, [dragStart, texture]);
+
   if (!texture) {
     return (
       <main className="flex flex-1 flex-col items-center justify-center bg-[#0f1117] text-slate-500">
@@ -1644,6 +1704,43 @@ export function PreviewCanvas({
     }
   };
 
+  // Export only the currently active texture PNG (includes unsaved brush edits if dirty)
+  const handleExportCurrentImage = async () => {
+    if (!texture || exportingSingle) return;
+    setExportingSingle(true);
+    try {
+      const baseName = texture.pack_rel_path.split('/').pop() || 'texture.png';
+      const filename = baseName.toLowerCase().endsWith('.png') ? baseName : `${baseName}.png`;
+      let blob: Blob | null = null;
+
+      if (rawCanvasRef.current && rawCanvasSourceKeyRef.current && brushDirty) {
+        if (floatingPasteRef.current) {
+          commitFloatingPaste();
+        }
+        blob = await new Promise<Blob | null>((resolve) => rawCanvasRef.current!.toBlob(resolve, 'image/png'));
+      } else {
+        const targetUrl = locUrl || origUrl;
+        const resp = await fetch(targetUrl);
+        if (!resp.ok) throw new Error(`下载失败 (HTTP ${resp.status})`);
+        blob = await resp.blob();
+      }
+      if (!blob) return;
+
+      const dlUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(dlUrl), 1000);
+    } catch (e) {
+      setBrushHint(`导出失败：${(e as Error).message}`);
+    } finally {
+      setExportingSingle(false);
+    }
+  };
+
   // Annotation / read-only surface handlers
   const handleSurfaceMouseDown = (e: React.MouseEvent<HTMLDivElement>, surfaceKind: 'orig' | 'loc') => {
     if (e.button === 1 || spaceDownRef.current || e.ctrlKey || e.metaKey) return;
@@ -1662,11 +1759,17 @@ export function PreviewCanvas({
       }
       return;
     }
-    if (tool !== 'annotate') return;
+    if (tool !== 'annotate' || e.button !== 0) return;
     e.stopPropagation();
+    e.preventDefault();
     const pt = getPixelCoords(e);
+    annotateSurfaceElRef.current = e.currentTarget;
+    dragStartRef.current = pt;
+    dragCurrRef.current = pt;
+    lastAnnotateClientRef.current = { x: e.clientX, y: e.clientY };
     setDragStart(pt);
     setDragCurr(pt);
+    setPendingBox(null);
   };
 
   const handleSurfaceMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1682,7 +1785,9 @@ export function PreviewCanvas({
       });
       return;
     }
-    if (tool === 'annotate' && dragStart) {
+    if (tool === 'annotate' && dragStartRef.current) {
+      lastAnnotateClientRef.current = { x: e.clientX, y: e.clientY };
+      dragCurrRef.current = pt;
       setDragCurr(pt);
     }
   };
@@ -1692,15 +1797,7 @@ export function PreviewCanvas({
       selectDragStartRef.current = null;
       return;
     }
-    if (tool !== 'annotate' || !dragStart || !dragCurr) return;
-    const x = Math.min(dragStart.x, dragCurr.x);
-    const y = Math.min(dragStart.y, dragCurr.y);
-    const w = Math.max(16, Math.abs(dragCurr.x - dragStart.x));
-    const h = Math.max(16, Math.abs(dragCurr.y - dragStart.y));
-    setPendingBox({ x, y, w, h });
-    setPendingComment('');
-    setDragStart(null);
-    setDragCurr(null);
+    // Annotation drag completion is handled reliably by window mouseup listener
   };
 
   const confirmPendingAnnotation = () => {
@@ -2036,15 +2133,37 @@ export function PreviewCanvas({
           </div>
         ))}
 
-        {dragStart && dragCurr && (
+        {dragStart && dragCurr && (() => {
+          const dx = Math.min(dragStart.x, dragCurr.x);
+          const dy = Math.min(dragStart.y, dragCurr.y);
+          const dw = Math.abs(dragCurr.x - dragStart.x) + 1;
+          const dh = Math.abs(dragCurr.y - dragStart.y) + 1;
+          return (
+            <div
+              style={{
+                left: dx * zoom,
+                top: dy * zoom,
+                width: dw * zoom,
+                height: dh * zoom,
+              }}
+              className="pointer-events-none absolute z-30 border-2 border-dashed border-amber-400 bg-amber-400/15"
+            >
+              <span className="absolute -top-5 left-0 whitespace-nowrap rounded bg-amber-500 px-1 py-0.5 font-mono text-[10px] font-semibold text-slate-950 shadow">
+                {dw}×{dh}
+              </span>
+            </div>
+          );
+        })()}
+
+        {pendingBox && (
           <div
             style={{
-              left: Math.min(dragStart.x, dragCurr.x) * zoom,
-              top: Math.min(dragStart.y, dragCurr.y) * zoom,
-              width: Math.max(16, Math.abs(dragCurr.x - dragStart.x)) * zoom,
-              height: Math.max(16, Math.abs(dragCurr.y - dragStart.y)) * zoom,
+              left: pendingBox.x * zoom,
+              top: pendingBox.y * zoom,
+              width: pendingBox.w * zoom,
+              height: pendingBox.h * zoom,
             }}
-            className="pointer-events-none absolute z-30 border-2 border-dashed border-amber-400 bg-amber-400/15"
+            className="pointer-events-none absolute z-30 border-2 border-rose-400 bg-rose-500/15"
           />
         )}
       </div>
@@ -2124,6 +2243,15 @@ export function PreviewCanvas({
                 </button>
               </div>
             )}
+
+            <button
+              onClick={() => void handleExportCurrentImage()}
+              disabled={exportingSingle}
+              title="仅导出当前这张 PNG 贴图"
+              className="flex shrink-0 items-center rounded-md border border-emerald-500/40 bg-emerald-500/15 p-1.5 text-emerald-200 active:bg-emerald-500/30 disabled:opacity-40"
+            >
+              {exportingSingle ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+            </button>
 
             <button
               onClick={() => {
@@ -2456,16 +2584,27 @@ export function PreviewCanvas({
                     <ZoomIn className="h-3.5 w-3.5" />
                   </button>
                   <button
-                    onClick={() => {
-                      setZoom(2);
-                      setPan({ x: 24, y: 24 });
-                    }}
+                    onClick={() => fitCanvasToViewport()}
                     className="p-1 text-slate-400 hover:text-amber-300"
-                    title="重置缩放与位置"
+                    title="适配缩放与位置"
                   >
                     <RotateCcw className="h-3 w-3" />
                   </button>
                 </div>
+
+                <button
+                  onClick={() => void handleExportCurrentImage()}
+                  disabled={exportingSingle}
+                  title="仅导出当前正在编辑/查看的这张 PNG 贴图（包含未保存的画笔修改）"
+                  className="flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+                >
+                  {exportingSingle ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  导出此图
+                </button>
               </>
             )}
           </div>
