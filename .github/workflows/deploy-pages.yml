@@ -39,7 +39,7 @@ jobs:
 
       - name: Build frontend for GitHub Pages
         env:
-          VITE_API_BASE: ${{ inputs.api_base || vars.VITE_API_BASE || '' }}
+          VITE_API_BASE: ${{ inputs.api_base || vars.VITE_API_BASE || secrets.VITE_API_BASE || '' }}
         run: |
           npm --prefix frontend ci
           npm --prefix frontend run build
