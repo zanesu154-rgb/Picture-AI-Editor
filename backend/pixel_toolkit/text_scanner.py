@@ -87,9 +87,14 @@ def refine_text_box_to_pixels(
     arr: np.ndarray,
     box: dict[str, Any],
     pad: int = 1,
-    expand: int = 4,
+    expand: int = 2,
 ) -> dict[str, int]:
-    """Snap a coarse (x, y, w, h) text box tightly onto actual foreground text pixels."""
+    """Snap a coarse (x, y, w, h) text box tightly onto actual foreground text pixels.
+
+    Uses the interior median of the box as the true background color (immune to outside page
+    frames) and scales the foreground threshold with the box's peak text contrast so subtle
+    parchment grain and light UI borders are cleanly stripped away.
+    """
     img_h, img_w = arr.shape[:2]
     ox = max(0, min(img_w - 1, int(round(float(box.get("x", 0))))))
     oy = max(0, min(img_h - 1, int(round(float(box.get("y", 0))))))
@@ -97,7 +102,7 @@ def refine_text_box_to_pixels(
     oh = max(1, min(img_h - oy, int(round(float(box.get("h", 1))))))
     fallback = {"x": ox, "y": oy, "w": ow, "h": oh}
 
-    # Expanded search window
+    # Slightly expanded search window (small expand=2 prevents grabbing nearby icons/borders)
     wx0 = max(0, ox - expand)
     wy0 = max(0, oy - expand)
     wx1 = min(img_w, ox + ow + expand)
@@ -110,38 +115,37 @@ def refine_text_box_to_pixels(
     rgb = sub[:, :, :3].astype(np.float32)
     alpha = sub[:, :, 3]
 
-    # Sample 2px outer border ring of search window to estimate local background
-    ring_mask = np.zeros((sh, sw), dtype=np.bool_)
-    ring_mask[:2, :] = True
-    ring_mask[-2:, :] = True
-    ring_mask[:, :2] = True
-    ring_mask[:, -2:] = True
-    ring_alpha = alpha[ring_mask]
+    # Estimate background from the original box interior (text strokes occupy <30% of a box,
+    # so the interior median is reliably the true parchment/panel background, not an outer border).
+    orig_sub = arr[oy : oy + oh, ox : ox + ow]
+    orig_alpha = orig_sub[:, :, 3]
+    orig_rgb = orig_sub[:, :, :3].astype(np.float32)
 
-    if float(np.mean(ring_alpha < 32)) > 0.55:
+    if float(np.mean(orig_alpha < 32)) > 0.55:
         fg_mask = alpha >= 32
     else:
-        opaque_ring = rgb[ring_mask & (alpha >= 32)]
-        if opaque_ring.shape[0] < 4:
+        opaque_orig = orig_rgb[orig_alpha >= 32]
+        if opaque_orig.shape[0] < 4:
             fg_mask = alpha >= 32
         else:
-            bg_rgb = np.median(opaque_ring, axis=0)
-            ring_dist = np.sqrt(np.sum((opaque_ring - bg_rgb) ** 2, axis=1))
-            ring_mad = float(np.median(ring_dist))
-            thresh = max(24.0, min(52.0, 2.2 * ring_mad + 18.0))
+            bg_rgb = np.median(opaque_orig, axis=0)
+            orig_dist = np.sqrt(np.sum((opaque_orig - bg_rgb) ** 2, axis=1))
+            box_mad = float(np.median(orig_dist))
+            peak_dist = float(np.percentile(orig_dist, 96))
+            # Scale threshold with actual text contrast so parchment dither & tan borders are excluded
+            thresh = max(30.0, 2.5 * box_mad + 16.0, 0.35 * peak_dist)
             dist = np.sqrt(np.sum((rgb - bg_rgb[None, None, :]) ** 2, axis=2))
             fg_mask = (alpha >= 32) & (dist >= thresh)
 
     if not np.any(fg_mask):
         return fallback
 
-    # Local coordinates of original box inside search window
     lx0 = ox - wx0
     ly0 = oy - wy0
     lx1 = ox + ow - wx0
     ly1 = oy + oh - wy0
 
-    comps = _connected_components(fg_mask)
+    comps = _connected_components(fg_mask, eight_conn=False)
     kept_x0, kept_y0 = sw, sh
     kept_x1, kept_y1 = 0, 0
     kept_any = False
@@ -151,16 +155,17 @@ def refine_text_box_to_pixels(
             continue
         cw = cx1 - cx0
         ch = cy1 - cy0
-        # Skip huge outer UI frame that spans almost the entire expanded window
-        if cw >= sw - 1 and ch >= sh - 1 and (ow < sw - 2 or oh < sh - 2):
+        touches_outer = cx0 == 0 or cy0 == 0 or cx1 == sw or cy1 == sh
+        # Reject long page-border strips or full-frame lines touching the outer edge of the window
+        if touches_outer and (cw >= max(16, int(sw * 0.85)) or ch >= max(16, int(sh * 0.85))):
             continue
-        # Must overlap original box (with 1px tolerance)
-        if cx1 <= lx0 - 1 or cx0 >= lx1 + 1 or cy1 <= ly0 - 1 or cy0 >= ly1 + 1:
+        # Must overlap original box
+        if cx1 <= lx0 or cx0 >= lx1 or cy1 <= ly0 or cy0 >= ly1:
             continue
-        # Reject components whose center lies far outside original box
+        # Center must lie inside original box (prevents pulling in adjacent icons outside the box)
         ccx = 0.5 * (cx0 + cx1)
         ccy = 0.5 * (cy0 + cy1)
-        if not (lx0 - 2 <= ccx <= lx1 + 2 and ly0 - 2 <= ccy <= ly1 + 2):
+        if not (lx0 - 1 <= ccx <= lx1 + 1 and ly0 - 1 <= ccy <= ly1 + 1):
             continue
         kept_any = True
         if cx0 < kept_x0:
@@ -182,8 +187,8 @@ def refine_text_box_to_pixels(
     nw = nx1 - nx0
     nh = ny1 - ny0
 
-    # Sanity guard: don't collapse to tiny speck or blow up > 2.2x original area
-    if nw < 3 or nh < 3 or (nw * nh) > max(120, int(ow * oh * 2.2)):
+    # Sanity guard: don't collapse to tiny speck or blow up larger than original box + small margin
+    if nw < 3 or nh < 3 or (nw * nh) > max(120, int(ow * oh * 1.4)):
         return fallback
     return {"x": nx0, "y": ny0, "w": nw, "h": nh}
 

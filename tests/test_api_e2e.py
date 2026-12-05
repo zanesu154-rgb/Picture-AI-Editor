@@ -285,9 +285,12 @@ def test_auto_scan_text_boxes():
     atlas_boxes = detect_text_boxes_local(np.array(atlas))
     assert len(atlas_boxes) >= 2
 
-    # Loose LLM box gets tightened tightly around "CRAFTING"
-    refined = refine_text_box_to_pixels(arr, {"x": 14, "y": 12, "w": 90, "h": 26})
-    assert refined["w"] < 85 and refined["h"] <= 16
+    # Loose LLM box gets tightened tightly around "CRAFTING" (even when touching a tan page border)
+    im_border = im.copy()
+    dr_b = ImageDraw.Draw(im_border)
+    dr_b.rectangle([0, 10, 199, 14], fill=(196, 178, 145, 255))  # tan top page border
+    refined = refine_text_box_to_pixels(np.array(im_border), {"x": 14, "y": 10, "w": 90, "h": 28})
+    assert refined["y"] >= 16 and refined["w"] < 75 and refined["h"] <= 15
 
     # Parser handles fenced JSON (both legacy x/y/w/h and Gemini-native 0..1000 box_2d [ymin, xmin, ymax, xmax])
     parsed = parse_llm_text_boxes(
