@@ -296,19 +296,15 @@ def test_auto_scan_text_boxes():
     clipped = refine_text_box_to_pixels(arr, {"x": 19, "y": 17, "w": 38, "h": 13}, pad=1, expand=3, expand_x=12)
     assert clipped["w"] >= 45
 
-    # Drifted AI box (7px below real text, right over a solid icon row) ignores the icon row and snaps UP onto "CRAFTING"
-    from backend.pixel_toolkit.text_scanner import snap_ai_boxes_to_local_text
+    # Verify build_scan_tiles crops empty transparent bottom half & splits wide 1024x512 atlas into 2 overlapping high-res tiles
+    from backend.pixel_toolkit.text_scanner import build_scan_tiles
 
-    im_icons = im.copy()
-    dr_i = ImageDraw.Draw(im_icons)
-    dr_i.rectangle([20, 32, 32, 42], fill=(60, 60, 65, 255))   # solid bottle icon
-    dr_i.rectangle([42, 33, 56, 41], fill=(220, 180, 40, 255)) # solid gold ingot icon
-    snapped = snap_ai_boxes_to_local_text(
-        np.array(im_icons),
-        [{"x": 20, "y": 29, "w": 48, "h": 10, "text": "CRAFTING", "zh": "合成"}],
-    )
-    assert len(snapped) == 1
-    assert snapped[0]["y"] <= 22 and snapped[0]["text"] == "CRAFTING" and snapped[0]["zh"] == "合成"
+    wide_atlas = np.zeros((512, 1024, 4), dtype=np.uint8)
+    wide_atlas[10:250, 0:1024] = (200, 190, 170, 255)
+    tiles = build_scan_tiles(wide_atlas, max_tile=560, overlap=48)
+    assert len(tiles) == 2
+    assert all(t[3] <= 260 for t in tiles)  # empty bottom half cropped out
+    assert tiles[0][2] > tiles[1][0]        # tiles overlap cleanly
 
     # Parser handles fenced JSON (both legacy x/y/w/h and Gemini-native 0..1000 box_2d [ymin, xmin, ymax, xmax])
     parsed = parse_llm_text_boxes(

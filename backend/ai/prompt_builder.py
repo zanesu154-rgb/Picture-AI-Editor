@@ -462,7 +462,7 @@ def build_vision_triage_request(
 
 
 def build_text_scan_request(
-    png_path: Path,
+    png_source: Path | bytes,
     img_w: int,
     img_h: int,
 ) -> tuple[str, list[ImageInput]]:
@@ -471,8 +471,9 @@ def build_text_scan_request(
     Using normalized 0..1000 [ymin, xmin, ymax, xmax] matches Gemini's native grounding coordinate
     space and avoids aspect-ratio coordinate skew (e.g. 2x Y offset on 1024x512 textures).
     """
+    png_bytes = png_source if isinstance(png_source, (bytes, bytearray)) else png_source.read_bytes()
     images: list[ImageInput] = [
-        ImageInput(label="Target Texture", png_bytes=png_path.read_bytes()),
+        ImageInput(label="Target Texture", png_bytes=bytes(png_bytes)),
     ]
 
     prompt = f"""你是游戏 UI 贴图文字定位专家。请扫描这张 {img_w}x{img_h} 像素的游戏贴图，找出图中**所有可见的文字区域**（标题、按钮标签、药水/物品名称、说明文字、数值标签等）。

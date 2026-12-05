@@ -1,6 +1,8 @@
 """Workbench router: AI code-driven localization, visual annotation refinement, manual script run, and version snapshots."""
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import re
 import uuid
@@ -25,6 +27,7 @@ from backend.db import get_conn, now_ts, parse_json_col, row_to_dict
 from backend.pixel_toolkit.auditor import audit_custom_uv_slices, make_diff_image
 from backend.pixel_toolkit.engine import load_image
 from backend.pixel_toolkit.text_scanner import (
+    build_scan_tiles,
     detect_text_boxes_local,
     parse_llm_text_boxes,
     snap_ai_boxes_to_local_text,
@@ -816,22 +819,46 @@ async def scan_texture_text(project_id: str, texture_id: str, body: ScanTextBody
             profile = None
 
     if profile is not None and opts.mode != "local":
-        prompt, images = build_text_scan_request(target_path, img_w, img_h)
-        try:
+        tiles = build_scan_tiles(arr, max_tile=560, overlap=48)
+
+        async def _scan_tile(tile: tuple[int, int, int, int]) -> list[dict[str, Any]]:
+            tx0, ty0, tx1, ty1 = tile
+            tw, th = tx1 - tx0, ty1 - ty0
+            crop_im = im.crop((tx0, ty0, tx1, ty1))
+            buf = io.BytesIO()
+            crop_im.save(buf, format="PNG")
+            prompt, images = build_text_scan_request(buf.getvalue(), tw, th)
             resp = await call_vision_llm_detailed(
                 profile=profile,
                 system_prompt="你是精准的游戏 UI 像素贴图文字定位助手。只输出符合要求的 JSON 数组，不要输出多余说明。",
                 user_text=prompt,
                 images=images,
             )
-            raw_boxes = parse_llm_text_boxes(resp.text, img_w, img_h, arr=arr)
+            tile_arr = arr[ty0:ty1, tx0:tx1]
+            tile_boxes = parse_llm_text_boxes(resp.text, tw, th, arr=tile_arr)
+            mapped: list[dict[str, Any]] = []
+            for b in tile_boxes:
+                mapped.append({
+                    "x": tx0 + b["x"],
+                    "y": ty0 + b["y"],
+                    "w": b["w"],
+                    "h": b["h"],
+                    "text": b.get("text", ""),
+                    "zh": b.get("zh", ""),
+                    "source": "ai+pixel",
+                })
+            return mapped
+
+        try:
+            tile_results = await asyncio.gather(*(_scan_tile(t) for t in tiles))
+            raw_boxes = [b for sub in tile_results for b in sub]
             refined = snap_ai_boxes_to_local_text(arr, raw_boxes)
             return {
                 "boxes": refined,
                 "engine": "ai+pixel",
                 "image_width": img_w,
                 "image_height": img_h,
-                "note": f"AI 视觉识别 + 像素贴边完成，共找到 {len(refined)} 处文本区域",
+                "note": f"AI 高清分块识别（{len(tiles)} 块）+ 像素贴边完成，共找到 {len(refined)} 处文本区域",
             }
         except Exception as exc:
             if opts.mode == "ai":

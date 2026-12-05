@@ -549,129 +549,71 @@ def parse_llm_text_boxes(
     return _merge_boxes(out, img_w, img_h)
 
 
-def _snap_single_line_to_text_band(
+def build_scan_tiles(
     arr: np.ndarray,
-    box: dict[str, Any],
-    search_y: int = 10,
-) -> dict[str, int]:
-    """Snap a single-line AI box vertically onto the nearest thin-stroke text band.
+    max_tile: int = 560,
+    overlap: int = 48,
+) -> list[tuple[int, int, int, int]]:
+    """Crop to the non-empty opaque bounding box and split large textures into overlapping high-res tiles.
 
-    Distinguishes pixel text rows (many thin 1-3px horizontal ink strokes) from blank
-    parchment gaps (0 strokes) and solid icon rows (wide >=7px filled blocks), correcting
-    4-10px vertical LLM drift on compact multi-row UI grids without snapping onto icons.
+    Cropping out empty transparent margins (e.g. bottom 50% of 1024x512 entity books) and
+    splitting wide atlases into <=560px tiles gives Vision LLMs 2-4x higher effective resolution
+    on tiny 6-8px pixel fonts, eliminating vertical drift without heuristic box jumping.
     """
-    img_h, img_w = arr.shape[:2]
-    ox = max(0, min(img_w - 1, int(round(float(box.get("x", 0))))))
-    oy = max(0, min(img_h - 1, int(round(float(box.get("y", 0))))))
-    ow = max(1, min(img_w - ox, int(round(float(box.get("w", 1))))))
-    oh = max(1, min(img_h - oy, int(round(float(box.get("h", 1))))))
-    base = {"x": ox, "y": oy, "w": ow, "h": oh}
+    h, w = arr.shape[:2]
+    opaque = arr[:, :, 3] >= 16
+    ys, xs = np.nonzero(opaque)
+    if ys.size == 0:
+        return [(0, 0, w, h)]
 
-    # Only run single-line vertical band snapping on single-line-height boxes
-    if oh > 16 or ow < 8:
-        return base
+    pad = 4
+    bx0 = max(0, int(xs.min()) - pad)
+    by0 = max(0, int(ys.min()) - pad)
+    bx1 = min(w, int(xs.max()) + 1 + pad)
+    by1 = min(h, int(ys.max()) + 1 + pad)
+    bw = bx1 - bx0
+    bh = by1 - by0
 
-    sx0 = max(0, ox - 4)
-    sx1 = min(img_w, ox + ow + 4)
-    sy0 = max(0, oy - search_y)
-    sy1 = min(img_h, oy + oh + search_y)
-    sub = arr[sy0:sy1, sx0:sx1]
-    sh, sw = sub.shape[:2]
-    if sh < 5 or sw < 6:
-        return base
+    # Compute tile grid dimensions (cap at 2x2 = 4 tiles to keep latency/cost bounded)
+    nx = 1 if bw <= max_tile else 2
+    ny = 1 if bh <= max_tile else 2
 
-    alpha = sub[:, :, 3]
-    opaque_mask = alpha >= 32
-    if float(np.mean(~opaque_mask)) > 0.6:
-        fg = opaque_mask
-    else:
-        rgb = sub[:, :, :3].astype(np.float32)
-        op_rgb = rgb[opaque_mask]
-        if op_rgb.shape[0] < 8:
-            return base
-        bg_rgb = np.median(op_rgb, axis=0)
-        op_dists = np.sqrt(np.sum((op_rgb - bg_rgb) ** 2, axis=1))
-        mad = float(np.median(op_dists))
-        thresh = max(28.0, min(55.0, 2.2 * mad + 14.0))
-        dist = np.sqrt(np.sum((rgb - bg_rgb[None, None, :]) ** 2, axis=2))
-        fg = opaque_mask & (dist >= thresh)
+    def _split_1d(start: int, end: int, n: int) -> list[tuple[int, int]]:
+        if n <= 1:
+            return [(start, end)]
+        mid = (start + end) // 2
+        half_ov = overlap // 2
+        return [
+            (start, min(end, mid + half_ov)),
+            (max(start, mid - half_ov), end),
+        ]
 
-    # Score each row by counting thin (1..3px) horizontal foreground runs while penalizing wide (>=7px) icon blobs
-    scores = np.zeros(sh, dtype=np.float32)
-    for r in range(sh):
-        row = fg[r]
-        thin_runs = 0
-        wide_runs = 0
-        run_len = 0
-        for val in row:
-            if val:
-                run_len += 1
-            elif run_len > 0:
-                if 1 <= run_len <= 3:
-                    thin_runs += 1
-                elif run_len >= 7:
-                    wide_runs += 1
-                run_len = 0
-        if run_len > 0:
-            if 1 <= run_len <= 3:
-                thin_runs += 1
-            elif run_len >= 7:
-                wide_runs += 1
-        scores[r] = max(0.0, float(thin_runs) - 2.0 * float(wide_runs))
-
-    # Extract contiguous vertical bands where scores >= 2.5 (bridging 1px internal gap)
-    active = scores >= 2.5
-    if not np.any(active):
-        return base
-
-    bands: list[tuple[int, int, float]] = []
-    r = 0
-    while r < sh:
-        if not active[r]:
-            r += 1
-            continue
-        b0 = r
-        while r < sh and (active[r] or (r + 1 < sh and active[r + 1])):
-            r += 1
-        b1 = r
-        bh = b1 - b0
-        if 4 <= bh <= 14:
-            band_score = float(np.mean(scores[b0:b1])) * min(bh, 9)
-            bands.append((b0, b1, band_score))
-
-    if not bands:
-        return base
-
-    orig_cy = (oy - sy0) + oh * 0.5
-    # Pick the highest-quality text band closest to orig_cy
-    best_band = max(
-        bands,
-        key=lambda b: b[2] - abs(0.5 * (b[0] + b[1]) - orig_cy) * 1.4,
-    )
-    ny0 = sy0 + best_band[0]
-    nh = best_band[1] - best_band[0]
-    return {"x": ox, "y": ny0, "w": ow, "h": nh}
+    x_ranges = _split_1d(bx0, bx1, nx)
+    y_ranges = _split_1d(by0, by1, ny)
+    tiles: list[tuple[int, int, int, int]] = []
+    for ty0, ty1 in y_ranges:
+        for tx0, tx1 in x_ranges:
+            if tx1 - tx0 >= 8 and ty1 - ty0 >= 8:
+                tiles.append((tx0, ty0, tx1, ty1))
+    return tiles or [(0, 0, w, h)]
 
 
 def snap_ai_boxes_to_local_text(
     arr: np.ndarray,
     ai_boxes: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Refine AI-predicted text boxes onto exact text pixels without snapping onto icon rows."""
+    """Tighten AI-predicted text boxes onto exact text pixels (horizontal word-completion, no vertical jumping)."""
     if not ai_boxes:
         return []
 
     img_h, img_w = arr.shape[:2]
     refined: list[dict[str, Any]] = []
     for ab in ai_boxes:
-        # 1) Correct 4-10px vertical LLM drift on compact single-line labels using thin-stroke text-band detection
-        band_box = _snap_single_line_to_text_band(arr, ab, search_y=10)
-        # 2) Tighten horizontally (completing clipped first/last letters) and vertically (±1px)
         tight = refine_text_box_to_pixels(
             arr,
-            band_box,
+            ab,
             pad=1,
-            expand=1 if ab["h"] <= 16 else 3,
+            expand=2,
             expand_x=10,
         )
         refined.append({
@@ -685,5 +627,6 @@ def snap_ai_boxes_to_local_text(
         })
 
     return _merge_boxes(refined, img_w, img_h)
+
 
 
