@@ -296,12 +296,16 @@ def test_auto_scan_text_boxes():
     clipped = refine_text_box_to_pixels(arr, {"x": 19, "y": 17, "w": 38, "h": 13}, pad=1, expand=3, expand_x=12)
     assert clipped["w"] >= 45
 
-    # Drifted AI box (7px below real text into blank parchment) snaps onto exact local text box
+    # Drifted AI box (7px below real text, right over a solid icon row) ignores the icon row and snaps UP onto "CRAFTING"
     from backend.pixel_toolkit.text_scanner import snap_ai_boxes_to_local_text
 
+    im_icons = im.copy()
+    dr_i = ImageDraw.Draw(im_icons)
+    dr_i.rectangle([20, 32, 32, 42], fill=(60, 60, 65, 255))   # solid bottle icon
+    dr_i.rectangle([42, 33, 56, 41], fill=(220, 180, 40, 255)) # solid gold ingot icon
     snapped = snap_ai_boxes_to_local_text(
-        arr,
-        [{"x": 20, "y": 27, "w": 48, "h": 10, "text": "CRAFTING", "zh": "合成"}],
+        np.array(im_icons),
+        [{"x": 20, "y": 29, "w": 48, "h": 10, "text": "CRAFTING", "zh": "合成"}],
     )
     assert len(snapped) == 1
     assert snapped[0]["y"] <= 22 and snapped[0]["text"] == "CRAFTING" and snapped[0]["zh"] == "合成"

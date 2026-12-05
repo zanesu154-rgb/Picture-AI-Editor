@@ -549,97 +549,141 @@ def parse_llm_text_boxes(
     return _merge_boxes(out, img_w, img_h)
 
 
+def _snap_single_line_to_text_band(
+    arr: np.ndarray,
+    box: dict[str, Any],
+    search_y: int = 10,
+) -> dict[str, int]:
+    """Snap a single-line AI box vertically onto the nearest thin-stroke text band.
+
+    Distinguishes pixel text rows (many thin 1-3px horizontal ink strokes) from blank
+    parchment gaps (0 strokes) and solid icon rows (wide >=7px filled blocks), correcting
+    4-10px vertical LLM drift on compact multi-row UI grids without snapping onto icons.
+    """
+    img_h, img_w = arr.shape[:2]
+    ox = max(0, min(img_w - 1, int(round(float(box.get("x", 0))))))
+    oy = max(0, min(img_h - 1, int(round(float(box.get("y", 0))))))
+    ow = max(1, min(img_w - ox, int(round(float(box.get("w", 1))))))
+    oh = max(1, min(img_h - oy, int(round(float(box.get("h", 1))))))
+    base = {"x": ox, "y": oy, "w": ow, "h": oh}
+
+    # Only run single-line vertical band snapping on single-line-height boxes
+    if oh > 16 or ow < 8:
+        return base
+
+    sx0 = max(0, ox - 4)
+    sx1 = min(img_w, ox + ow + 4)
+    sy0 = max(0, oy - search_y)
+    sy1 = min(img_h, oy + oh + search_y)
+    sub = arr[sy0:sy1, sx0:sx1]
+    sh, sw = sub.shape[:2]
+    if sh < 5 or sw < 6:
+        return base
+
+    alpha = sub[:, :, 3]
+    opaque_mask = alpha >= 32
+    if float(np.mean(~opaque_mask)) > 0.6:
+        fg = opaque_mask
+    else:
+        rgb = sub[:, :, :3].astype(np.float32)
+        op_rgb = rgb[opaque_mask]
+        if op_rgb.shape[0] < 8:
+            return base
+        bg_rgb = np.median(op_rgb, axis=0)
+        op_dists = np.sqrt(np.sum((op_rgb - bg_rgb) ** 2, axis=1))
+        mad = float(np.median(op_dists))
+        thresh = max(28.0, min(55.0, 2.2 * mad + 14.0))
+        dist = np.sqrt(np.sum((rgb - bg_rgb[None, None, :]) ** 2, axis=2))
+        fg = opaque_mask & (dist >= thresh)
+
+    # Score each row by counting thin (1..3px) horizontal foreground runs while penalizing wide (>=7px) icon blobs
+    scores = np.zeros(sh, dtype=np.float32)
+    for r in range(sh):
+        row = fg[r]
+        thin_runs = 0
+        wide_runs = 0
+        run_len = 0
+        for val in row:
+            if val:
+                run_len += 1
+            elif run_len > 0:
+                if 1 <= run_len <= 3:
+                    thin_runs += 1
+                elif run_len >= 7:
+                    wide_runs += 1
+                run_len = 0
+        if run_len > 0:
+            if 1 <= run_len <= 3:
+                thin_runs += 1
+            elif run_len >= 7:
+                wide_runs += 1
+        scores[r] = max(0.0, float(thin_runs) - 2.0 * float(wide_runs))
+
+    # Extract contiguous vertical bands where scores >= 2.5 (bridging 1px internal gap)
+    active = scores >= 2.5
+    if not np.any(active):
+        return base
+
+    bands: list[tuple[int, int, float]] = []
+    r = 0
+    while r < sh:
+        if not active[r]:
+            r += 1
+            continue
+        b0 = r
+        while r < sh and (active[r] or (r + 1 < sh and active[r + 1])):
+            r += 1
+        b1 = r
+        bh = b1 - b0
+        if 4 <= bh <= 14:
+            band_score = float(np.mean(scores[b0:b1])) * min(bh, 9)
+            bands.append((b0, b1, band_score))
+
+    if not bands:
+        return base
+
+    orig_cy = (oy - sy0) + oh * 0.5
+    # Pick the highest-quality text band closest to orig_cy
+    best_band = max(
+        bands,
+        key=lambda b: b[2] - abs(0.5 * (b[0] + b[1]) - orig_cy) * 1.4,
+    )
+    ny0 = sy0 + best_band[0]
+    nh = best_band[1] - best_band[0]
+    return {"x": ox, "y": ny0, "w": ow, "h": nh}
+
+
 def snap_ai_boxes_to_local_text(
     arr: np.ndarray,
     ai_boxes: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Snap AI-predicted semantic text boxes onto pixel-exact local text detections.
-
-    Vision LLMs have high semantic accuracy (ignoring icons/frames) but can drift 4-10px
-    vertically on compact multi-row grids. The offline NumPy detector has 0px coordinate
-    drift on real glyphs. Matching each AI box to its nearest local text box combines
-    AI's semantic filtering with pixel-exact coordinates.
-    """
+    """Refine AI-predicted text boxes onto exact text pixels without snapping onto icon rows."""
     if not ai_boxes:
         return []
 
     img_h, img_w = arr.shape[:2]
-    local_boxes = detect_text_boxes_local(arr, max_boxes=300)
-
-    # Pre-score (ai_idx, local_idx) candidate pairs for greedy 1-to-1 matching
-    pairs: list[tuple[float, int, int]] = []
-    for ai_i, ab in enumerate(ai_boxes):
-        ax0, ay0, aw, ah = ab["x"], ab["y"], ab["w"], ab["h"]
-        ax1, ay1 = ax0 + aw, ay0 + ah
-        acx, acy = ax0 + aw * 0.5, ay0 + ah * 0.5
-        max_dy = max(14.0, ah * 1.45)
-
-        for loc_i, lb in enumerate(local_boxes):
-            lx0, ly0, lw, lh = lb["x"], lb["y"], lb["w"], lb["h"]
-            lx1, ly1 = lx0 + lw, ly0 + lh
-            lcx, lcy = lx0 + lw * 0.5, ly0 + lh * 0.5
-
-            dy = abs(lcy - acy)
-            if dy > max_dy:
-                continue
-            # Require horizontal overlap or small horizontal gap, and compatible width
-            h_gap = max(0, lx0 - ax1, ax0 - lx1)
-            if h_gap > 8:
-                continue
-            if lw > aw * 2.2 + 18 or aw > lw * 3.0 + 24:
-                continue
-            # Prefer close vertical + horizontal center alignment
-            dx = abs(lcx - acx)
-            score = dy * 1.6 + dx * 0.6 + h_gap * 2.0
-            pairs.append((score, ai_i, loc_i))
-
-    pairs.sort(key=lambda t: t[0])
-    matched_local_for_ai: dict[int, list[int]] = {}
-    used_locals: set[int] = set()
-
-    # Pass 1: greedy 1-to-1 best match so adjacent compact rows never steal each other's text
-    for _score, ai_i, loc_i in pairs:
-        if ai_i in matched_local_for_ai or loc_i in used_locals:
-            continue
-        matched_local_for_ai[ai_i] = [loc_i]
-        used_locals.add(loc_i)
-
-    # Pass 2: if a tall AI box (multi-line title, h >= 18) covers additional unused local lines inside it, union them
-    for ai_i, ab in enumerate(ai_boxes):
-        if ab["h"] < 18:
-            continue
-        ax0, ay0, ax1, ay1 = ab["x"], ab["y"], ab["x"] + ab["w"], ab["y"] + ab["h"]
-        for loc_i, lb in enumerate(local_boxes):
-            if loc_i in used_locals:
-                continue
-            lcx = lb["x"] + lb["w"] * 0.5
-            lcy = lb["y"] + lb["h"] * 0.5
-            if ax0 - 4 <= lcx <= ax1 + 4 and ay0 - 3 <= lcy <= ay1 + 3:
-                matched_local_for_ai.setdefault(ai_i, []).append(loc_i)
-                used_locals.add(loc_i)
-
     refined: list[dict[str, Any]] = []
-    for ai_i, ab in enumerate(ai_boxes):
-        loc_ids = matched_local_for_ai.get(ai_i)
-        if loc_ids:
-            x0 = min(local_boxes[i]["x"] for i in loc_ids)
-            y0 = min(local_boxes[i]["y"] for i in loc_ids)
-            x1 = max(local_boxes[i]["x"] + local_boxes[i]["w"] for i in loc_ids)
-            y1 = max(local_boxes[i]["y"] + local_boxes[i]["h"] for i in loc_ids)
-            # Re-check tight bounds (keeps 1px pad)
-            snapped = {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
-        else:
-            snapped = refine_text_box_to_pixels(arr, ab, pad=1, expand=3, expand_x=10)
-
+    for ab in ai_boxes:
+        # 1) Correct 4-10px vertical LLM drift on compact single-line labels using thin-stroke text-band detection
+        band_box = _snap_single_line_to_text_band(arr, ab, search_y=10)
+        # 2) Tighten horizontally (completing clipped first/last letters) and vertically (±1px)
+        tight = refine_text_box_to_pixels(
+            arr,
+            band_box,
+            pad=1,
+            expand=1 if ab["h"] <= 16 else 3,
+            expand_x=10,
+        )
         refined.append({
-            "x": snapped["x"],
-            "y": snapped["y"],
-            "w": snapped["w"],
-            "h": snapped["h"],
+            "x": tight["x"],
+            "y": tight["y"],
+            "w": tight["w"],
+            "h": tight["h"],
             "text": ab.get("text", ""),
             "zh": ab.get("zh", ""),
             "source": "ai+pixel",
         })
 
     return _merge_boxes(refined, img_w, img_h)
+
 
