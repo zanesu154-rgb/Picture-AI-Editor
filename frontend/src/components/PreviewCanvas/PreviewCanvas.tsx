@@ -79,6 +79,7 @@ interface Props {
   allTextures: TextureItem[];
   activeVersion: TextureVersion | null;
   annotations: AnnotationBox[];
+  selectedProfileId?: string;
   onAddAnnotation: (ann: AnnotationBox) => void;
   onRemoveAnnotation: (id: string) => void;
   onSavePixelEdit: (pngBlob: Blob) => Promise<void>;
@@ -452,6 +453,7 @@ export function PreviewCanvas({
   allTextures,
   activeVersion,
   annotations,
+  selectedProfileId,
   onAddAnnotation,
   onRemoveAnnotation,
   onSavePixelEdit,
@@ -545,8 +547,9 @@ export function PreviewCanvas({
   const [multiSelectMode, setMultiSelectMode] = useState(false);
   const [selectionSource, setSelectionSource] = useState<'edit' | 'orig'>('edit');
   const [scanningText, setScanningText] = useState(false);
-  const [scanMode, setScanMode] = useState<'auto' | 'local'>('auto');
+  const [scanMode, setScanMode] = useState<'ai' | 'local'>('ai');
   const [scanStatusMsg, setScanStatusMsg] = useState<string | null>(null);
+  const scanReqIdRef = useRef(0);
   const selectDragStartRef = useRef<{
     x: number;
     y: number;
@@ -673,6 +676,9 @@ export function PreviewCanvas({
     }
     setBrushDirty(false);
     setBrushHint('');
+    scanReqIdRef.current += 1;
+    setScanningText(false);
+    setScanStatusMsg(null);
     setOverlapAlign(false);
     setPeekOverlap(false);
     rawCanvasSourceKeyRef.current = '';
@@ -1087,11 +1093,12 @@ export function PreviewCanvas({
   }, [selections, selectionSource, commitFloatingPaste, pushUndoSnapshot, syncDisplayCanvas]);
 
   const handleAutoScanText = useCallback(
-    async (targetKind: 'selections' | 'annotations', modeOverride?: 'auto' | 'local') => {
+    async (targetKind: 'selections' | 'annotations', modeOverride?: 'ai' | 'local') => {
       if (!texture || scanningText) return;
+      const reqId = ++scanReqIdRef.current;
       setScanningText(true);
       const useMode = modeOverride ?? scanMode;
-      const statusText = useMode === 'local' ? '正在本地像素扫描文本…' : '正在自动扫描全图文本…';
+      const statusText = useMode === 'local' ? '正在本地像素扫描文本…' : '正在 AI 视觉扫描全图文本…';
       if (targetKind === 'selections') {
         setBrushHint(statusText);
       } else {
@@ -1101,10 +1108,14 @@ export function PreviewCanvas({
         const res = await api.scanTextureText(projectId, texture.id, {
           mode: useMode,
           target: 'current',
+          profile_id: selectedProfileId || null,
         });
+        if (scanReqIdRef.current !== reqId) return;
         const boxes = res.boxes || [];
         if (boxes.length === 0) {
-          const emptyMsg = res.engine === 'ai+pixel' ? '未检测到可见文本区域' : '本地像素扫描未检测到明显文本，可切换 AI 扫描';
+          const emptyMsg =
+            res.note ||
+            (res.engine === 'ai+pixel' ? 'AI 未检测到可见文本区域' : '本地像素扫描未检测到明显文本，可切换 AI 扫描');
           if (targetKind === 'selections') setBrushHint(emptyMsg);
           else setScanStatusMsg(emptyMsg);
           return;
@@ -1138,14 +1149,15 @@ export function PreviewCanvas({
           setScanStatusMsg(`已自动标注 ${boxes.length} 处文本（${res.engine === 'ai+pixel' ? 'AI+像素贴边' : '本地扫描'}）`);
         }
       } catch (e) {
+        if (scanReqIdRef.current !== reqId) return;
         const errMsg = `自动扫描失败：${e instanceof Error ? e.message : '未知错误'}`;
         if (targetKind === 'selections') setBrushHint(errMsg);
         else setScanStatusMsg(errMsg);
       } finally {
-        setScanningText(false);
+        if (scanReqIdRef.current === reqId) setScanningText(false);
       }
     },
-    [texture, scanningText, scanMode, projectId, commitFloatingPaste, onAddAnnotation]
+    [texture, scanningText, scanMode, projectId, selectedProfileId, commitFloatingPaste, onAddAnnotation]
   );
 
   // Keyboard shortcuts (Aseprite-style pixel-art bindings)
@@ -2900,15 +2912,15 @@ export function PreviewCanvas({
                       自动框选文本
                     </button>
                     <button
-                      onClick={() => setScanMode((m) => (m === 'auto' ? 'local' : 'auto'))}
+                      onClick={() => setScanMode((m) => (m === 'ai' ? 'local' : 'ai'))}
                       title={
-                        scanMode === 'auto'
-                          ? '当前：AI 视觉 + 像素贴边（未配置模型时自动降级本地像素扫描）。点击切换纯本地快扫'
-                          : '当前：纯本地像素快扫（免 Token、毫秒级）。点击切回 AI 视觉+像素贴边'
+                        scanMode === 'ai'
+                          ? '当前：AI 视觉 + 像素贴边（使用右侧当前选中的模型）。点击切换纯本地像素快扫'
+                          : '当前：纯本地像素快扫（免 Token、毫秒级）。点击切回 AI 视觉 + 像素贴边'
                       }
                       className="border-l border-cyan-500/30 px-1.5 py-1 text-[10px] text-cyan-300 hover:bg-cyan-500/20"
                     >
-                      {scanMode === 'auto' ? 'AI' : '本地'}
+                      {scanMode === 'ai' ? 'AI' : '本地'}
                     </button>
                   </div>
                   <button

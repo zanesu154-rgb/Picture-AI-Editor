@@ -279,6 +279,12 @@ def test_auto_scan_text_boxes():
     has_bot = any(b["y"] <= 76 and b["y"] + b["h"] >= 72 and b["w"] >= 25 for b in boxes)
     assert has_top and has_bot
 
+    # Also verify mostly-transparent UV atlas (like 1024x512 entity books where >75% is alpha=0)
+    atlas = Image.new("RGBA", (512, 256), (0, 0, 0, 0))
+    atlas.paste(im, (20, 40))
+    atlas_boxes = detect_text_boxes_local(np.array(atlas))
+    assert len(atlas_boxes) >= 2
+
     # Loose LLM box gets tightened tightly around "CRAFTING"
     refined = refine_text_box_to_pixels(arr, {"x": 14, "y": 12, "w": 90, "h": 26})
     assert refined["w"] < 85 and refined["h"] <= 16

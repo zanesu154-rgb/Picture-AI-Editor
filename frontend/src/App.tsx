@@ -539,6 +539,7 @@ export default function App() {
                 allTextures={project.textures}
                 activeVersion={activeVersion}
                 annotations={annotations}
+                selectedProfileId={selectedProfileId}
                 onAddAnnotation={(ann) => setAnnotations((prev) => [...prev, ann])}
                 onRemoveAnnotation={(id) => setAnnotations((prev) => prev.filter((a) => a.id !== id))}
                 onSavePixelEdit={handleSavePixelEdit}

@@ -243,17 +243,21 @@ def detect_text_boxes_local(arr: np.ndarray, max_boxes: int = 80) -> list[dict[s
     rgb = arr[:, :, :3].astype(np.float32)
     alpha = arr[:, :, 3]
     opaque = alpha >= 32
-    opaque_ratio = float(np.mean(opaque))
+    if not np.any(opaque):
+        return []
 
-    # Build foreground glyph candidate mask
-    if opaque_ratio < 0.35:
-        # Mostly transparent texture (e.g. HUD / title sprite): opaque pixels are candidates
+    # Always run local-contrast detection on opaque pixels first:
+    # even on mostly-transparent UV atlases (e.g. 1024x512 entity books where 70% is empty),
+    # text is printed on opaque parchment/UI panels!
+    local_bg = _box_blur_rgb(rgb, alpha, radius=5)
+    diff = np.sqrt(np.sum((rgb - local_bg) ** 2, axis=2))
+    fg_mask = opaque & (diff >= 30.0)
+
+    # If the texture is a sparse transparent text sprite (uniform-colored letters directly on alpha=0),
+    # local contrast against opaque neighbors is near zero; include isolated small opaque regions.
+    opaque_ratio = float(np.mean(opaque))
+    if opaque_ratio < 0.25 and int(np.sum(fg_mask)) < 24:
         fg_mask = opaque.copy()
-    else:
-        # Opaque or mixed UI panel: compare each opaque pixel against local 11x11 neighborhood mean
-        local_bg = _box_blur_rgb(rgb, alpha, radius=5)
-        diff = np.sqrt(np.sum((rgb - local_bg) ** 2, axis=2))
-        fg_mask = opaque & (diff >= 34.0)
 
     comps = _connected_components(fg_mask, eight_conn=False)
     max_glyph_h = max(24, min(42, int(h * 0.25)))
