@@ -385,7 +385,7 @@ export function smartEraseSelection(
     return 'transparent';
   }
 
-  // Compute median RGBA of non-transparent border pixels (robust against stray ink pixels)
+  // Compute median RGBA + adaptive MAD threshold so nearby borders/icons/shadows are strictly rejected
   const medianOf = (arr: number[]) => {
     const s = arr.slice().sort((a, b) => a - b);
     return s[Math.floor(s.length / 2)];
@@ -395,43 +395,72 @@ export function smartEraseSelection(
   const medB = medianOf(ringB);
   const medA = medianOf(ringA);
 
-  // Helper: fetch a border pixel if it's close enough to background (ignore stray text/outline on edge)
-  const getBorderColor = (px: number, py: number): [number, number, number, number] | null => {
-    if (px < 0 || px >= width || py < 0 || py >= height) return null;
-    const idx = (py * width + px) * 4;
-    const a = data[idx + 3];
-    if (a === 0) return null;
-    const diff =
-      Math.abs(data[idx] - medR) +
-      Math.abs(data[idx + 1] - medG) +
-      Math.abs(data[idx + 2] - medB);
-    if (diff > 90) return null;
-    return [data[idx], data[idx + 1], data[idx + 2], a];
-  };
+  const ringDists = ringR.map(
+    (r, i) => Math.abs(r - medR) + Math.abs(ringG[i] - medG) + Math.abs(ringB[i] - medB)
+  );
+  const mad = medianOf(ringDists);
+  // Tight adaptive Manhattan threshold (~8..15 per channel) rejects dark frames & colored icons
+  const outlierThresh = Math.max(24, Math.min(46, Math.round(2.0 * mad + 12)));
 
   // Find the actual border pixel closest to median RGBA as a palette-exact fallback
   let fallback: [number, number, number, number] = [medR, medG, medB, medA];
   let bestFallbackDist = Infinity;
   for (let i = 0; i < ringR.length; i++) {
-    const d = Math.abs(ringR[i] - medR) + Math.abs(ringG[i] - medG) + Math.abs(ringB[i] - medB);
+    const d = ringDists[i];
     if (d < bestFallbackDist) {
       bestFallbackDist = d;
       fallback = [ringR[i], ringG[i], ringB[i], ringA[i]];
     }
   }
 
-  // Case 2: Nearest-neighbor copy from the closest clean border pixel (zero color blending / zero muddiness)
+  // Helper: fetch a border pixel only if it matches the dominant background within tight MAD tolerance
+  const getBorderColor = (px: number, py: number): [number, number, number, number] | null => {
+    if (px < 0 || px >= width || py < 0 || py >= height) return null;
+    const idx = (py * width + px) * 4;
+    const a = data[idx + 3];
+    if (a < 20) return null;
+    const diff =
+      Math.abs(data[idx] - medR) +
+      Math.abs(data[idx + 1] - medG) +
+      Math.abs(data[idx + 2] - medB);
+    if (diff > outlierThresh) return null;
+    return [data[idx], data[idx + 1], data[idx + 2], a];
+  };
+
+  // Pre-evaluate each of the 4 edges; if >35% of an edge is contaminated (e.g. touches a dark page border
+  // or colorful icon row), disable that entire edge so it never extrudes stripes inward.
+  const evalEdge = (coords: Array<[number, number]>) => {
+    let valid = 0;
+    const colors: Array<[number, number, number, number] | null> = coords.map(([px, py]) => {
+      const c = getBorderColor(px, py);
+      if (c) valid++;
+      return c;
+    });
+    const clean = coords.length > 0 && valid / coords.length >= 0.65;
+    return { clean, colors };
+  };
+
+  const bw = x1 - x0;
+  const bh = y1 - y0;
+  const topEdge = evalEdge(Array.from({ length: bw }, (_, i) => [x0 + i, y0 - 1]));
+  const botEdge = evalEdge(Array.from({ length: bw }, (_, i) => [x0 + i, y1]));
+  const leftEdge = evalEdge(Array.from({ length: bh }, (_, i) => [x0 - 1, y0 + i]));
+  const rightEdge = evalEdge(Array.from({ length: bh }, (_, i) => [x1, y0 + i]));
+
+  // Case 2: Nearest-neighbor copy from clean, non-contaminated edges (palette-exact, zero color bleeding)
   for (let y = y0; y < y1; y++) {
-    const dt = y - (y0 - 1);
-    const db = y1 - y;
-    const leftC = getBorderColor(x0 - 1, y) || getBorderColor(x0 - 2, y);
-    const rightC = getBorderColor(x1, y) || getBorderColor(x1 + 1, y);
+    const iy = y - y0;
+    const dt = iy + 1;
+    const db = bh - iy;
+    const leftC = leftEdge.clean ? leftEdge.colors[iy] : null;
+    const rightC = rightEdge.clean ? rightEdge.colors[iy] : null;
 
     for (let x = x0; x < x1; x++) {
-      const dl = x - (x0 - 1);
-      const dr = x1 - x;
-      const topC = getBorderColor(x, y0 - 1) || getBorderColor(x, y0 - 2);
-      const botC = getBorderColor(x, y1) || getBorderColor(x, y1 + 1);
+      const ix = x - x0;
+      const dl = ix + 1;
+      const dr = bw - ix;
+      const topC = topEdge.clean ? topEdge.colors[ix] : null;
+      const botC = botEdge.clean ? botEdge.colors[ix] : null;
 
       let chosen: [number, number, number, number] | null = null;
       let minDist = Infinity;

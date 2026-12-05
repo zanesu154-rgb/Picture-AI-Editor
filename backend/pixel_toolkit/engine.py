@@ -430,31 +430,41 @@ def _inpaint_box_from_border(
     opaque_ring = ring_px[ring_px[:, 3] >= 20]
     pool = opaque_ring if len(opaque_ring) else ring_px
     med_f = np.median(pool, axis=0).astype(np.float32)
+    pool_dists = np.abs(pool[:, :3].astype(np.float32) - med_f[:3]).sum(axis=1)
+    mad = float(np.median(pool_dists))
+    outlier_thresh = max(24.0, min(46.0, 2.0 * mad + 12.0))
+
     # Pick an actual palette pixel from the border closest to median (no synthetic blended colors)
-    fallback_idx = int(np.argmin(np.abs(pool[:, :3].astype(np.float32) - med_f[:3]).sum(axis=1)))
+    fallback_idx = int(np.argmin(pool_dists))
     fallback_px = pool[fallback_idx].astype(np.uint8)
 
-    def _clean_edge(edge_arr: np.ndarray) -> np.ndarray:
-        """Replace outlier pixels (e.g. stray sprites/borders) on an edge strip with palette-exact fallback."""
+    def _clean_edge(edge_arr: np.ndarray) -> tuple[np.ndarray, bool]:
+        """Replace outlier pixels with palette-exact fallback; flag edge as contaminated if >35% are outliers."""
         arr = edge_arr.astype(np.uint8).copy()
         dist = np.abs(arr[:, :3].astype(np.float32) - med_f[:3]).sum(axis=1)
-        bad = (arr[:, 3] < 20) | (dist > 65)
+        bad = (arr[:, 3] < 20) | (dist > outlier_thresh)
+        clean = len(arr) > 0 and float(np.mean(~bad)) >= 0.65
         arr[bad] = fallback_px
-        return arr
+        return arr, clean
 
     bh, bw = y1 - y0, x1 - x0
-    top_e = _clean_edge(orig_arr[y0 - 1, x0:x1]) if y0 > 0 else np.tile(fallback_px, (bw, 1))
-    bot_e = _clean_edge(orig_arr[y1, x0:x1]) if y1 < h else np.tile(fallback_px, (bw, 1))
-    left_e = _clean_edge(orig_arr[y0:y1, x0 - 1]) if x0 > 0 else np.tile(fallback_px, (bh, 1))
-    right_e = _clean_edge(orig_arr[y0:y1, x1]) if x1 < w else np.tile(fallback_px, (bh, 1))
+    top_e, top_ok = _clean_edge(orig_arr[y0 - 1, x0:x1]) if y0 > 0 else (np.tile(fallback_px, (bw, 1)), False)
+    bot_e, bot_ok = _clean_edge(orig_arr[y1, x0:x1]) if y1 < h else (np.tile(fallback_px, (bw, 1)), False)
+    left_e, left_ok = _clean_edge(orig_arr[y0:y1, x0 - 1]) if x0 > 0 else (np.tile(fallback_px, (bh, 1)), False)
+    right_e, right_ok = _clean_edge(orig_arr[y0:y1, x1]) if x1 < w else (np.tile(fallback_px, (bh, 1)), False)
 
-    # Nearest-neighbor copy from the closest clean edge pixel (zero color blending / crisp pixel art)
+    # Nearest-neighbor copy from the closest clean, non-contaminated edge pixel
     ys = np.arange(bh, dtype=np.int32)[:, None]
     xs = np.arange(bw, dtype=np.int32)[None, :]
-    dt = np.broadcast_to(ys + 1, (bh, bw))
-    db = np.broadcast_to(bh - ys, (bh, bw))
-    dl = np.broadcast_to(xs + 1, (bh, bw))
-    dr = np.broadcast_to(bw - xs, (bh, bw))
+    big = 10**6
+    dt = np.broadcast_to(ys + 1, (bh, bw)) if top_ok else np.full((bh, bw), big, dtype=np.int32)
+    db = np.broadcast_to(bh - ys, (bh, bw)) if bot_ok else np.full((bh, bw), big, dtype=np.int32)
+    dl = np.broadcast_to(xs + 1, (bh, bw)) if left_ok else np.full((bh, bw), big, dtype=np.int32)
+    dr = np.broadcast_to(bw - xs, (bh, bw)) if right_ok else np.full((bh, bw), big, dtype=np.int32)
+
+    if not (top_ok or bot_ok or left_ok or right_ok):
+        out_arr[y0:y1, x0:x1] = fallback_px
+        return
 
     dists = np.stack([dt, db, dl, dr], axis=0)  # (4, bh, bw)
     nearest_side = np.argmin(dists, axis=0)      # (bh, bw)
