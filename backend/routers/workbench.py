@@ -17,11 +17,18 @@ from backend.ai.prompt_builder import (
     build_initial_localization_request,
     build_refinement_request,
     build_system_prompt,
+    build_text_scan_request,
 )
 from backend.ai.script_runner import execute_localization_script, extract_python_code
 from backend.config import FONTS_DIR, PROJECTS_DIR
 from backend.db import get_conn, now_ts, parse_json_col, row_to_dict
 from backend.pixel_toolkit.auditor import audit_custom_uv_slices, make_diff_image
+from backend.pixel_toolkit.engine import load_image
+from backend.pixel_toolkit.text_scanner import (
+    detect_text_boxes_local,
+    parse_llm_text_boxes,
+    refine_text_box_to_pixels,
+)
 from backend.routers.settings import get_active_llm_profile
 from backend.routers.skills import get_enabled_skills
 
@@ -702,4 +709,104 @@ def clear_chat_messages(project_id: str, texture_id: str):
             (project_id, texture_id),
         )
     return {"ok": True}
+
+
+class ScanTextBody(BaseModel):
+    mode: str = Field(default="auto", pattern="^(auto|ai|local)$")
+    target: str = Field(default="current", pattern="^(current|original)$")
+    profile_id: str | None = None
+
+
+@router.post("/scan-text")
+async def scan_texture_text(project_id: str, texture_id: str, body: ScanTextBody | None = None):
+    """Auto-scan all text regions in a texture.
+
+    - `mode="auto"`: uses Vision LLM + pixel-exact border refinement when an LLM profile is configured,
+      otherwise automatically falls back to the offline NumPy pixel-text scanner.
+    - `mode="ai"`: explicitly requires Vision LLM + pixel-exact border refinement.
+    - `mode="local"`: instant offline NumPy pixel-text scanner (zero API cost).
+    """
+    opts = body or ScanTextBody()
+    proj, tex = _load_project_and_texture(project_id, texture_id)
+
+    orig_path = Path(proj["root_dir"]) / tex["rel_path"]
+    target_path = orig_path
+    if opts.target == "current" and tex.get("active_version_id"):
+        with get_conn() as conn:
+            ver = row_to_dict(
+                conn.execute(
+                    "SELECT output_png_path FROM texture_versions WHERE id = ? AND texture_id = ?",
+                    (tex["active_version_id"], texture_id),
+                ).fetchone()
+            )
+        if ver and ver.get("output_png_path") and Path(ver["output_png_path"]).exists():
+            target_path = Path(ver["output_png_path"])
+
+    if not target_path.exists():
+        raise HTTPException(status_code=404, detail="贴图文件不存在")
+
+    im, arr = load_image(target_path)
+    img_w, img_h = im.size
+
+    # Determine whether to use AI vision or offline local detector
+    profile: dict[str, Any] | None = None
+    if opts.mode in ("auto", "ai"):
+        try:
+            profile = get_active_llm_profile(opts.profile_id)
+        except HTTPException:
+            if opts.mode == "ai":
+                raise
+            profile = None
+
+    if profile is not None and opts.mode != "local":
+        prompt, images = build_text_scan_request(target_path, img_w, img_h)
+        try:
+            resp = await call_vision_llm_detailed(
+                profile=profile,
+                system_prompt="你是精准的游戏 UI 像素贴图文字定位助手。只输出符合要求的 JSON 数组，不要输出多余说明。",
+                user_text=prompt,
+                images=images,
+            )
+            raw_boxes = parse_llm_text_boxes(resp.content, img_w, img_h)
+            refined: list[dict[str, Any]] = []
+            for b in raw_boxes:
+                tight = refine_text_box_to_pixels(arr, b, pad=1, expand=4)
+                refined.append({
+                    "x": tight["x"],
+                    "y": tight["y"],
+                    "w": tight["w"],
+                    "h": tight["h"],
+                    "text": b.get("text", ""),
+                    "zh": b.get("zh", ""),
+                    "source": "ai+pixel",
+                })
+            return {
+                "boxes": refined,
+                "engine": "ai+pixel",
+                "image_width": img_w,
+                "image_height": img_h,
+                "note": f"AI 视觉识别 + 像素贴边完成，共找到 {len(refined)} 处文本区域",
+            }
+        except Exception as exc:
+            if opts.mode == "ai":
+                raise HTTPException(status_code=502, detail=f"AI 文本扫描失败: {exc}")
+            # In auto mode, fall back gracefully to local pixel scanner
+            local_boxes = detect_text_boxes_local(arr)
+            return {
+                "boxes": local_boxes,
+                "engine": "local",
+                "image_width": img_w,
+                "image_height": img_h,
+                "note": f"AI 扫描暂不可用，已自动切换本地像素扫描，找到 {len(local_boxes)} 处候选文本区域",
+            }
+
+    local_boxes = detect_text_boxes_local(arr)
+    return {
+        "boxes": local_boxes,
+        "engine": "local",
+        "image_width": img_w,
+        "image_height": img_h,
+        "note": f"本地像素扫描完成，找到 {len(local_boxes)} 处候选文本区域",
+    }
+
 

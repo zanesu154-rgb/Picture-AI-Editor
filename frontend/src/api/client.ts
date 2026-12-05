@@ -702,6 +702,34 @@ export const api = {
       `/api/projects/${projectId}/textures/${textureId}/versions`,
       { method: 'DELETE' }
     ),
+  scanTextureText: (
+    projectId: string,
+    textureId: string,
+    opts?: { mode?: 'auto' | 'ai' | 'local'; target?: 'current' | 'original'; profile_id?: string | null }
+  ) =>
+    req<{
+      boxes: Array<{
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+        text?: string;
+        zh?: string;
+        source?: string;
+      }>;
+      engine: 'ai+pixel' | 'local';
+      image_width: number;
+      image_height: number;
+      note: string;
+    }>(`/api/projects/${projectId}/textures/${textureId}/scan-text`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: opts?.mode ?? 'auto',
+        target: opts?.target ?? 'current',
+        profile_id: opts?.profile_id ?? null,
+      }),
+    }),
   listChat: (projectId: string, textureId: string) =>
     req<ChatMessageRecord[]>(`/api/projects/${projectId}/textures/${textureId}/chat`),
   saveChatMessage: (projectId: string, textureId: string, msg: ChatMessageRecord) =>

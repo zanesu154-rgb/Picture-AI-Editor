@@ -459,3 +459,41 @@ def build_vision_triage_request(
 ]
 ```"""
     return prompt, [ImageInput(label="Texture Triage Contact Sheet", png_bytes=buf.getvalue())]
+
+
+def build_text_scan_request(
+    png_path: Path,
+    img_w: int,
+    img_h: int,
+) -> tuple[str, list[ImageInput]]:
+    """Build a focused Vision LLM request to locate all text regions in pixel coordinates."""
+    images: list[ImageInput] = [
+        ImageInput(label="Target Texture", png_bytes=png_path.read_bytes()),
+    ]
+    grid_res = _make_coord_grid_overlay(png_path)
+    grid_hint = ""
+    if grid_res is not None:
+        grid_bytes, step = grid_res
+        images.append(ImageInput(label=f"Coordinate Grid Overlay (step={step}px)", png_bytes=grid_bytes))
+        grid_hint = (
+            f"\n第 2 张图在原图上直接叠加了 0 边距像素坐标网格（每 {step}px 一条线，数字标签精确对应原图像素坐标 x / y）。"
+            "请严格对照网格线读出每段文本的像素坐标。"
+        )
+
+    prompt = f"""你是游戏 UI 贴图文字定位专家。请扫描这张 {img_w}x{img_h} 像素的游戏贴图，找出图中**所有可见的文字区域**（标题、按钮标签、说明段落中的每一行或每个独立文本块、属性栏标签等）。{grid_hint}
+
+要求：
+1. 只框选真正的文字区域，不要框选纯图标、边框、按钮底图或插画。
+2. 每个框尽量紧贴该行/该处文字本身（独立标题、按钮、不同行的文字请分别给框，不要把相距很远的多段文字合并成一个大框）。
+3. 坐标必须使用原图像素坐标：左上角 `(x, y)` 与宽高 `(w, h)`，范围在 `0..{img_w}` 和 `0..{img_h}` 内。
+4. `text` 填写识别到的原文，`zh` 填写简洁自然的中文翻译建议（如果原文已是中文则可留空）。
+5. 如果图中没有任何文字，返回空数组 `[]`。
+
+请严格只输出 JSON 数组（不要输出任何额外解释）：
+```json
+[
+  {{"x": 12, "y": 24, "w": 68, "h": 11, "text": "CRAFTING", "zh": "合成"}}
+]
+```"""
+    return prompt, images
+

@@ -1,0 +1,434 @@
+"""Hybrid pixel-exact text box detection and refinement for UI textures.
+
+Provides:
+1. `refine_text_box_to_pixels`: snaps a coarse bounding box (e.g. from Vision LLM)
+   tightly onto the real high-contrast text foreground pixels using local border
+   background estimation and connected-component filtering.
+2. `detect_text_boxes_local`: fast offline NumPy pixel-text detector (zero API cost)
+   using 2D integral-image local background contrast + glyph connected-component
+   filtering + horizontal text-line clustering.
+3. `parse_llm_text_boxes`: resilient JSON parser for Vision LLM text scan responses.
+"""
+from __future__ import annotations
+
+import json
+import re
+from collections import deque
+from typing import Any
+
+import numpy as np
+
+
+def _box_blur_rgb(rgb: np.ndarray, alpha: np.ndarray, radius: int) -> np.ndarray:
+    """Fast O(H*W) masked box average of opaque pixels via 2D integral images."""
+    h, w = alpha.shape
+    opaque = (alpha >= 32).astype(np.float32)
+    r = max(1, int(radius))
+
+    # Pad with edge replication so border pixels have valid neighborhoods
+    op_p = np.pad(opaque, ((r, r), (r, r)), mode="edge")
+    rgb_p = np.pad(rgb * opaque[:, :, None], ((r, r), (r, r), (0, 0)), mode="edge")
+
+    def _int2d(a: np.ndarray) -> np.ndarray:
+        out = np.zeros((a.shape[0] + 1, a.shape[1] + 1) + a.shape[2:], dtype=np.float64)
+        out[1:, 1:] = np.cumsum(np.cumsum(a, axis=0), axis=1)
+        return out
+
+    s_op = _int2d(op_p)
+    s_rgb = _int2d(rgb_p)
+    k = 2 * r + 1
+    cnt = s_op[k:, k:] - s_op[:-k, k:] - s_op[k:, :-k] + s_op[:-k, :-k]
+    tot = s_rgb[k:, k:] - s_rgb[:-k, k:] - s_rgb[k:, :-k] + s_rgb[:-k, :-k]
+    return (tot / np.maximum(cnt[:, :, None], 1.0)).astype(np.float32)
+
+
+def _connected_components(mask: np.ndarray, eight_conn: bool = True) -> list[tuple[int, int, int, int, int]]:
+    """Return list of (x0, y0, x1_excl, y1_excl, area) for connected True regions."""
+    h, w = mask.shape
+    visited = np.zeros((h, w), dtype=np.bool_)
+    ys, xs = np.nonzero(mask)
+    comps: list[tuple[int, int, int, int, int]] = []
+    nbrs = (
+        ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+        if eight_conn
+        else ((-1, 0), (0, -1), (0, 1), (1, 0))
+    )
+
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if visited[sy, sx]:
+            continue
+        visited[sy, sx] = True
+        q: deque[tuple[int, int]] = deque([(sy, sx)])
+        min_x = max_x = sx
+        min_y = max_y = sy
+        area = 0
+        while q:
+            cy, cx = q.popleft()
+            area += 1
+            if cx < min_x:
+                min_x = cx
+            if cx > max_x:
+                max_x = cx
+            if cy < min_y:
+                min_y = cy
+            if cy > max_y:
+                max_y = cy
+            for dy, dx in nbrs:
+                ny = cy + dy
+                nx = cx + dx
+                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not visited[ny, nx]:
+                    visited[ny, nx] = True
+                    q.append((ny, nx))
+        comps.append((min_x, min_y, max_x + 1, max_y + 1, area))
+    return comps
+
+
+def refine_text_box_to_pixels(
+    arr: np.ndarray,
+    box: dict[str, Any],
+    pad: int = 1,
+    expand: int = 4,
+) -> dict[str, int]:
+    """Snap a coarse (x, y, w, h) text box tightly onto actual foreground text pixels."""
+    img_h, img_w = arr.shape[:2]
+    ox = max(0, min(img_w - 1, int(round(float(box.get("x", 0))))))
+    oy = max(0, min(img_h - 1, int(round(float(box.get("y", 0))))))
+    ow = max(1, min(img_w - ox, int(round(float(box.get("w", 1))))))
+    oh = max(1, min(img_h - oy, int(round(float(box.get("h", 1))))))
+    fallback = {"x": ox, "y": oy, "w": ow, "h": oh}
+
+    # Expanded search window
+    wx0 = max(0, ox - expand)
+    wy0 = max(0, oy - expand)
+    wx1 = min(img_w, ox + ow + expand)
+    wy1 = min(img_h, oy + oh + expand)
+    sub = arr[wy0:wy1, wx0:wx1]
+    sh, sw = sub.shape[:2]
+    if sh < 3 or sw < 3:
+        return fallback
+
+    rgb = sub[:, :, :3].astype(np.float32)
+    alpha = sub[:, :, 3]
+
+    # Sample 2px outer border ring of search window to estimate local background
+    ring_mask = np.zeros((sh, sw), dtype=np.bool_)
+    ring_mask[:2, :] = True
+    ring_mask[-2:, :] = True
+    ring_mask[:, :2] = True
+    ring_mask[:, -2:] = True
+    ring_alpha = alpha[ring_mask]
+
+    if float(np.mean(ring_alpha < 32)) > 0.55:
+        fg_mask = alpha >= 32
+    else:
+        opaque_ring = rgb[ring_mask & (alpha >= 32)]
+        if opaque_ring.shape[0] < 4:
+            fg_mask = alpha >= 32
+        else:
+            bg_rgb = np.median(opaque_ring, axis=0)
+            ring_dist = np.sqrt(np.sum((opaque_ring - bg_rgb) ** 2, axis=1))
+            ring_mad = float(np.median(ring_dist))
+            thresh = max(24.0, min(52.0, 2.2 * ring_mad + 18.0))
+            dist = np.sqrt(np.sum((rgb - bg_rgb[None, None, :]) ** 2, axis=2))
+            fg_mask = (alpha >= 32) & (dist >= thresh)
+
+    if not np.any(fg_mask):
+        return fallback
+
+    # Local coordinates of original box inside search window
+    lx0 = ox - wx0
+    ly0 = oy - wy0
+    lx1 = ox + ow - wx0
+    ly1 = oy + oh - wy0
+
+    comps = _connected_components(fg_mask)
+    kept_x0, kept_y0 = sw, sh
+    kept_x1, kept_y1 = 0, 0
+    kept_any = False
+
+    for cx0, cy0, cx1, cy1, area in comps:
+        if area < 2:
+            continue
+        cw = cx1 - cx0
+        ch = cy1 - cy0
+        # Skip huge outer UI frame that spans almost the entire expanded window
+        if cw >= sw - 1 and ch >= sh - 1 and (ow < sw - 2 or oh < sh - 2):
+            continue
+        # Must overlap original box (with 1px tolerance)
+        if cx1 <= lx0 - 1 or cx0 >= lx1 + 1 or cy1 <= ly0 - 1 or cy0 >= ly1 + 1:
+            continue
+        # Reject components whose center lies far outside original box
+        ccx = 0.5 * (cx0 + cx1)
+        ccy = 0.5 * (cy0 + cy1)
+        if not (lx0 - 2 <= ccx <= lx1 + 2 and ly0 - 2 <= ccy <= ly1 + 2):
+            continue
+        kept_any = True
+        if cx0 < kept_x0:
+            kept_x0 = cx0
+        if cy0 < kept_y0:
+            kept_y0 = cy0
+        if cx1 > kept_x1:
+            kept_x1 = cx1
+        if cy1 > kept_y1:
+            kept_y1 = cy1
+
+    if not kept_any:
+        return fallback
+
+    nx0 = max(0, wx0 + kept_x0 - pad)
+    ny0 = max(0, wy0 + kept_y0 - pad)
+    nx1 = min(img_w, wx0 + kept_x1 + pad)
+    ny1 = min(img_h, wy0 + kept_y1 + pad)
+    nw = nx1 - nx0
+    nh = ny1 - ny0
+
+    # Sanity guard: don't collapse to tiny speck or blow up > 2.2x original area
+    if nw < 3 or nh < 3 or (nw * nh) > max(120, int(ow * oh * 2.2)):
+        return fallback
+    return {"x": nx0, "y": ny0, "w": nw, "h": nh}
+
+
+def _merge_boxes(boxes: list[dict[str, Any]], img_w: int, img_h: int) -> list[dict[str, Any]]:
+    """Merge heavily overlapping boxes and sort top-to-bottom, left-to-right."""
+    if not boxes:
+        return []
+    merged: list[dict[str, Any]] = []
+    for b in sorted(boxes, key=lambda item: (item["y"], item["x"])):
+        x0 = max(0, min(img_w - 1, int(b["x"])))
+        y0 = max(0, min(img_h - 1, int(b["y"])))
+        x1 = max(x0 + 1, min(img_w, x0 + int(b["w"])))
+        y1 = max(y0 + 1, min(img_h, y0 + int(b["h"])))
+        placed = False
+        for m in merged:
+            mx0, my0 = m["x"], m["y"]
+            mx1, my1 = mx0 + m["w"], my0 + m["h"]
+            ix0 = max(x0, mx0)
+            iy0 = max(y0, my0)
+            ix1 = min(x1, mx1)
+            iy1 = min(y1, my1)
+            if ix1 > ix0 and iy1 > iy0:
+                inter = (ix1 - ix0) * (iy1 - iy0)
+                min_area = min((x1 - x0) * (y1 - y0), (mx1 - mx0) * (my1 - my0))
+                if inter >= 0.45 * max(1, min_area):
+                    nx0 = min(x0, mx0)
+                    ny0 = min(y0, my0)
+                    nx1 = max(x1, mx1)
+                    ny1 = max(y1, my1)
+                    m["x"], m["y"], m["w"], m["h"] = nx0, ny0, nx1 - nx0, ny1 - ny0
+                    if not m.get("text") and b.get("text"):
+                        m["text"] = b["text"]
+                    if not m.get("zh") and b.get("zh"):
+                        m["zh"] = b["zh"]
+                    placed = True
+                    break
+        if not placed:
+            item = dict(b)
+            item["x"], item["y"], item["w"], item["h"] = x0, y0, x1 - x0, y1 - y0
+            merged.append(item)
+    merged.sort(key=lambda item: (item["y"] // 8, item["x"]))
+    return merged
+
+
+def detect_text_boxes_local(arr: np.ndarray, max_boxes: int = 80) -> list[dict[str, Any]]:
+    """Fast offline NumPy pixel-text detector for UI textures (zero API cost).
+
+    Works on both solid/textured opaque UI panels (local contrast) and transparent
+    text sprites (alpha foreground), grouping glyph-sized connected components
+    into horizontal text-line boxes.
+    """
+    h, w = arr.shape[:2]
+    if h < 6 or w < 6:
+        return []
+
+    rgb = arr[:, :, :3].astype(np.float32)
+    alpha = arr[:, :, 3]
+    opaque = alpha >= 32
+    opaque_ratio = float(np.mean(opaque))
+
+    # Build foreground glyph candidate mask
+    if opaque_ratio < 0.35:
+        # Mostly transparent texture (e.g. HUD / title sprite): opaque pixels are candidates
+        fg_mask = opaque.copy()
+    else:
+        # Opaque or mixed UI panel: compare each opaque pixel against local 11x11 neighborhood mean
+        local_bg = _box_blur_rgb(rgb, alpha, radius=5)
+        diff = np.sqrt(np.sum((rgb - local_bg) ** 2, axis=2))
+        fg_mask = opaque & (diff >= 34.0)
+
+    comps = _connected_components(fg_mask, eight_conn=False)
+    max_glyph_h = max(24, min(42, int(h * 0.25)))
+    max_glyph_w = max(48, int(w * 0.9))
+
+    glyphs: list[tuple[int, int, int, int, int]] = []
+    for x0, y0, x1, y1, area in comps:
+        cw = x1 - x0
+        ch = y1 - y0
+        if ch < 4 or ch > max_glyph_h:
+            continue
+        if cw < 1 or cw > max_glyph_w:
+            continue
+        if area < 4:
+            continue
+        fill = area / float(cw * ch)
+        # Skip nearly solid filled rectangles (buttons/icons/tiles/bars) unless thin vertical stroke (like 'I'/'l'/'1')
+        if fill > 0.88 and cw >= 4 and ch >= 4:
+            continue
+        if fill < 0.12:
+            continue
+        glyphs.append((x0, y0, x1, y1, area))
+
+    if not glyphs:
+        return []
+
+    # Sort left-to-right for horizontal line clustering
+    glyphs.sort(key=lambda g: (g[0], g[1]))
+
+    # Union-Find clustering of horizontally adjacent glyphs on the same baseline
+    n = len(glyphs)
+    parent = list(range(n))
+
+    def _find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def _union(i: int, j: int) -> None:
+        ri, rj = _find(i), _find(j)
+        if ri != rj:
+            parent[ri] = rj
+
+    for i in range(n):
+        ax0, ay0, ax1, ay1, _ = glyphs[i]
+        ah = ay1 - ay0
+        acy = 0.5 * (ay0 + ay1)
+        for j in range(i + 1, n):
+            bx0, by0, bx1, by1, _ = glyphs[j]
+            # Early break since sorted by x0
+            if bx0 - ax1 > max(18, int(ah * 1.6)):
+                break
+            bh = by1 - by0
+            bcy = 0.5 * (by0 + by1)
+            min_h = min(ah, bh)
+            max_h = max(ah, bh)
+            if max_h > min_h * 2.2:
+                continue
+            v_overlap = min(ay1, by1) - max(ay0, by0)
+            if v_overlap < 0.4 * min_h and abs(acy - bcy) > 0.45 * max_h:
+                continue
+            h_gap = bx0 - ax1
+            max_gap = max(5, int(round(max_h * 1.05)))
+            if h_gap <= max_gap:
+                _union(i, j)
+
+    clusters: dict[int, list[tuple[int, int, int, int, int]]] = {}
+    for idx, g in enumerate(glyphs):
+        clusters.setdefault(_find(idx), []).append(g)
+
+    raw_boxes: list[dict[str, Any]] = []
+    for members in clusters.values():
+        x0 = min(g[0] for g in members)
+        y0 = min(g[1] for g in members)
+        x1 = max(g[2] for g in members)
+        y1 = max(g[3] for g in members)
+        cw = x1 - x0
+        ch = y1 - y0
+        if len(members) < 2:
+            # Allow single wide connected word (e.g. shadowed/outlined joined text) if wide with stroke transitions
+            if cw < 14 or cw < ch * 1.7:
+                continue
+            sub_m = fg_mask[y0:y1, x0:x1]
+            transitions = int(np.sum(sub_m[:, 1:] != sub_m[:, :-1]))
+            if transitions < max(6, ch):
+                continue
+        # Reject extremely thin 1-2px horizontal separator lines
+        if ch < 5 or cw < 6:
+            continue
+        pad = 1
+        bx = max(0, x0 - pad)
+        by = max(0, y0 - pad)
+        bx1 = min(w, x1 + pad)
+        by1 = min(h, y1 + pad)
+        raw_boxes.append({
+            "x": bx,
+            "y": by,
+            "w": bx1 - bx,
+            "h": by1 - by,
+            "text": "",
+            "zh": "",
+            "source": "local",
+        })
+
+    return _merge_boxes(raw_boxes, w, h)[:max_boxes]
+
+
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+
+def parse_llm_text_boxes(raw_text: str, img_w: int, img_h: int) -> list[dict[str, Any]]:
+    """Extract and sanitize text boxes JSON array from Vision LLM output."""
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+
+    candidates: list[str] = []
+    for m in _JSON_FENCE_RE.finditer(text):
+        candidates.append(m.group(1).strip())
+    # Also try raw bracket slice
+    lb = text.find("[")
+    rb = text.rfind("]")
+    if lb != -1 and rb > lb:
+        candidates.append(text[lb : rb + 1])
+    candidates.append(text)
+
+    parsed: Any = None
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict) and isinstance(obj.get("boxes"), list):
+                parsed = obj["boxes"]
+                break
+            if isinstance(obj, list):
+                parsed = obj
+                break
+        except Exception:
+            continue
+
+    if not isinstance(parsed, list):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        try:
+            if "x" in item and "y" in item and "w" in item and "h" in item:
+                x = int(round(float(item["x"])))
+                y = int(round(float(item["y"])))
+                w = int(round(float(item["w"])))
+                h = int(round(float(item["h"])))
+            elif all(k in item for k in ("x0", "y0", "x1", "y1")):
+                x = int(round(float(item["x0"])))
+                y = int(round(float(item["y0"])))
+                w = int(round(float(item["x1"]) - float(item["x0"])))
+                h = int(round(float(item["y1"]) - float(item["y0"])))
+            else:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if w <= 1 or h <= 1:
+            continue
+        x = max(0, min(img_w - 1, x))
+        y = max(0, min(img_h - 1, y))
+        w = max(2, min(img_w - x, w))
+        h = max(2, min(img_h - y, h))
+        out.append({
+            "x": x,
+            "y": y,
+            "w": w,
+            "h": h,
+            "text": str(item.get("text") or "").strip()[:160],
+            "zh": str(item.get("zh") or "").strip()[:160],
+            "source": "ai+pixel",
+        })
+    return _merge_boxes(out, img_w, img_h)

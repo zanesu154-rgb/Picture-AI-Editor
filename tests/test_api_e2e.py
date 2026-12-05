@@ -253,3 +253,70 @@ def test_community_skill_marketplace_flow():
             client.delete("/api/skills/auto-box-test.md")
             client.delete("/api/skills/auto-box-test-community.md")
 
+
+def test_auto_scan_text_boxes():
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from backend.pixel_toolkit.engine import get_font
+    from backend.pixel_toolkit.text_scanner import (
+        detect_text_boxes_local,
+        parse_llm_text_boxes,
+        refine_text_box_to_pixels,
+    )
+
+    # Create a 200x120 parchment-style UI panel with two clear lines of text
+    im = Image.new("RGBA", (200, 120), (220, 200, 165, 255))
+    dr = ImageDraw.Draw(im)
+    font = get_font("10px", 10)
+    dr.text((20, 18), "CRAFTING", font=font, fill=(45, 28, 16, 255))
+    dr.text((20, 68), "INVENTORY", font=font, fill=(45, 28, 16, 255))
+    arr = np.array(im)
+
+    boxes = detect_text_boxes_local(arr)
+    assert len(boxes) >= 2
+    # Check both lines are covered
+    has_top = any(b["y"] <= 26 and b["y"] + b["h"] >= 22 and b["w"] >= 25 for b in boxes)
+    has_bot = any(b["y"] <= 76 and b["y"] + b["h"] >= 72 and b["w"] >= 25 for b in boxes)
+    assert has_top and has_bot
+
+    # Loose LLM box gets tightened tightly around "CRAFTING"
+    refined = refine_text_box_to_pixels(arr, {"x": 14, "y": 12, "w": 90, "h": 26})
+    assert refined["w"] < 85 and refined["h"] <= 16
+
+    # Parser handles fenced JSON
+    parsed = parse_llm_text_boxes(
+        '```json\n[{"x": 18, "y": 16, "w": 60, "h": 12, "text": "CRAFTING", "zh": "合成"}]\n```',
+        200,
+        120,
+    )
+    assert len(parsed) == 1 and parsed[0]["text"] == "CRAFTING" and parsed[0]["zh"] == "合成"
+
+    # E2E API test: upload PNG in a mini resource pack zip and call POST /scan-text with mode="local"
+    png_buf = io.BytesIO()
+    im.save(png_buf, format="PNG")
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr("textures/ui/scan_test.png", png_buf.getvalue())
+    with TestClient(app) as client:
+        up = client.post(
+            "/api/projects/import-archive",
+            files={"file": ("scan_test.zip", zip_buf.getvalue(), "application/zip")},
+            data={"name": "scan-test-proj"},
+        )
+        assert up.status_code == 200
+        proj = up.json()
+        pid = proj["id"]
+        tid = proj["textures"][0]["id"]
+        try:
+            r = client.post(
+                f"/api/projects/{pid}/textures/{tid}/scan-text",
+                json={"mode": "local", "target": "current"},
+            )
+            assert r.status_code == 200
+            data = r.json()
+            assert data["engine"] == "local"
+            assert len(data["boxes"]) >= 2
+        finally:
+            client.delete(f"/api/projects/{pid}")
+
+

@@ -26,6 +26,7 @@ import {
   Redo2,
   RotateCcw,
   Save,
+  ScanText,
   Scissors,
   SlidersHorizontal,
   Sparkles,
@@ -543,6 +544,9 @@ export function PreviewCanvas({
   const [selections, setSelections] = useState<PixelRect[]>([]);
   const [multiSelectMode, setMultiSelectMode] = useState(false);
   const [selectionSource, setSelectionSource] = useState<'edit' | 'orig'>('edit');
+  const [scanningText, setScanningText] = useState(false);
+  const [scanMode, setScanMode] = useState<'auto' | 'local'>('auto');
+  const [scanStatusMsg, setScanStatusMsg] = useState<string | null>(null);
   const selectDragStartRef = useRef<{
     x: number;
     y: number;
@@ -1081,6 +1085,68 @@ export function PreviewCanvas({
         : `已邻近智能擦除 ${countLabel}（Ctrl+Z 可撤销）`
     );
   }, [selections, selectionSource, commitFloatingPaste, pushUndoSnapshot, syncDisplayCanvas]);
+
+  const handleAutoScanText = useCallback(
+    async (targetKind: 'selections' | 'annotations', modeOverride?: 'auto' | 'local') => {
+      if (!texture || scanningText) return;
+      setScanningText(true);
+      const useMode = modeOverride ?? scanMode;
+      const statusText = useMode === 'local' ? '正在本地像素扫描文本…' : '正在自动扫描全图文本…';
+      if (targetKind === 'selections') {
+        setBrushHint(statusText);
+      } else {
+        setScanStatusMsg(statusText);
+      }
+      try {
+        const res = await api.scanTextureText(projectId, texture.id, {
+          mode: useMode,
+          target: 'current',
+        });
+        const boxes = res.boxes || [];
+        if (boxes.length === 0) {
+          const emptyMsg = res.engine === 'ai+pixel' ? '未检测到可见文本区域' : '本地像素扫描未检测到明显文本，可切换 AI 扫描';
+          if (targetKind === 'selections') setBrushHint(emptyMsg);
+          else setScanStatusMsg(emptyMsg);
+          return;
+        }
+        if (targetKind === 'selections') {
+          if (floatingPasteRef.current) commitFloatingPaste();
+          setSelectionSource('edit');
+          setMultiSelectMode(true);
+          setSelections(boxes.map((b) => ({ x: b.x, y: b.y, w: b.w, h: b.h })));
+          setBrushHint(
+            `${res.engine === 'ai+pixel' ? 'AI+像素贴边' : '本地扫描'}：已框选 ${boxes.length} 处文本，可点「智能擦除」或点各框 × 剔除`
+          );
+        } else {
+          const ts = Date.now();
+          boxes.forEach((b, i) => {
+            const comment =
+              b.text && b.zh
+                ? `将文本 "${b.text}" 汉化为 "${b.zh}"`
+                : b.text
+                  ? `将文本 "${b.text}" 汉化为中文`
+                  : '汉化此处文本';
+            onAddAnnotation({
+              id: `scan-${ts}-${i}`,
+              x: b.x,
+              y: b.y,
+              w: b.w,
+              h: b.h,
+              comment,
+            });
+          });
+          setScanStatusMsg(`已自动标注 ${boxes.length} 处文本（${res.engine === 'ai+pixel' ? 'AI+像素贴边' : '本地扫描'}）`);
+        }
+      } catch (e) {
+        const errMsg = `自动扫描失败：${e instanceof Error ? e.message : '未知错误'}`;
+        if (targetKind === 'selections') setBrushHint(errMsg);
+        else setScanStatusMsg(errMsg);
+      } finally {
+        setScanningText(false);
+      }
+    },
+    [texture, scanningText, scanMode, projectId, commitFloatingPaste, onAddAnnotation]
+  );
 
   // Keyboard shortcuts (Aseprite-style pixel-art bindings)
   useEffect(() => {
@@ -2182,9 +2248,23 @@ export function PreviewCanvas({
               }}
               className="pointer-events-none absolute z-30 border-2 border-dashed border-sky-400 bg-sky-400/12"
             >
-              <span className="absolute -top-5 left-0 whitespace-nowrap rounded bg-sky-600/95 px-1 py-0.5 font-mono text-[10px] font-medium text-white shadow">
-                {selections.length > 1 ? `#${idx + 1} ` : ''}
-                {rect.w}×{rect.h}
+              <span className="pointer-events-auto absolute -top-5 left-0 flex items-center gap-1 whitespace-nowrap rounded bg-sky-600/95 px-1 py-0.5 font-mono text-[10px] font-medium text-white shadow">
+                <span>
+                  {selections.length > 1 ? `#${idx + 1} ` : ''}
+                  {rect.w}×{rect.h}
+                </span>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelections((prev) => prev.filter((_, i) => i !== idx));
+                  }}
+                  title="移除此选区"
+                  className="ml-0.5 rounded hover:bg-sky-800/90"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
               </span>
             </div>
           ))}
@@ -2656,6 +2736,24 @@ export function PreviewCanvas({
                   >
                     <Crosshair className="h-3.5 w-3.5" /> 批注
                   </button>
+                  {tool === 'annotate' && (
+                    <>
+                      <button
+                        onClick={() => handleAutoScanText('annotations')}
+                        disabled={scanningText}
+                        title="自动扫描全图所有文字并生成编号批注框（已配置 AI 时使用视觉识别+像素贴边，否则本地像素扫描）"
+                        className="flex items-center gap-1 rounded bg-rose-500/20 px-2 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/35 disabled:opacity-50"
+                      >
+                        {scanningText ? <Loader2 className="h-3 w-3 animate-spin" /> : <ScanText className="h-3 w-3" />}
+                        自动框选文本
+                      </button>
+                      {scanStatusMsg && (
+                        <span className="max-w-[200px] truncate px-1 text-[10px] text-rose-300" title={scanStatusMsg}>
+                          {scanStatusMsg}
+                        </span>
+                      )}
+                    </>
+                  )}
                   <button
                     onClick={() => {
                       setTool('brush');
@@ -2777,7 +2875,7 @@ export function PreviewCanvas({
                 </button>
               </div>
 
-              {/* Multi-select toggle (both desktop & mobile when select tool is active) + mobile quick smart-erase */}
+              {/* Multi-select toggle + Auto-Scan Text (both desktop & mobile when select tool is active) */}
               {brushTool === 'select' && (
                 <>
                   <button
@@ -2791,6 +2889,28 @@ export function PreviewCanvas({
                   >
                     +多选{selections.length > 1 ? ` (${selections.length})` : ''}
                   </button>
+                  <div className="flex shrink-0 items-center overflow-hidden rounded border border-cyan-500/40 bg-[#0d1017]">
+                    <button
+                      onClick={() => handleAutoScanText('selections')}
+                      disabled={scanningText}
+                      title="自动扫描并框选当前贴图中的所有文本区域（框选后可一键智能擦除或点各框 × 单独剔除）"
+                      className="flex items-center gap-1 whitespace-nowrap bg-cyan-500/20 px-2 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/35 disabled:opacity-50"
+                    >
+                      {scanningText ? <Loader2 className="h-3 w-3 animate-spin" /> : <ScanText className="h-3 w-3" />}
+                      自动框选文本
+                    </button>
+                    <button
+                      onClick={() => setScanMode((m) => (m === 'auto' ? 'local' : 'auto'))}
+                      title={
+                        scanMode === 'auto'
+                          ? '当前：AI 视觉 + 像素贴边（未配置模型时自动降级本地像素扫描）。点击切换纯本地快扫'
+                          : '当前：纯本地像素快扫（免 Token、毫秒级）。点击切回 AI 视觉+像素贴边'
+                      }
+                      className="border-l border-cyan-500/30 px-1.5 py-1 text-[10px] text-cyan-300 hover:bg-cyan-500/20"
+                    >
+                      {scanMode === 'auto' ? 'AI' : '本地'}
+                    </button>
+                  </div>
                   <button
                     onClick={handleSmartEraseSelection}
                     className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-amber-500/25 px-2 py-1 text-[11px] font-medium text-amber-200 lg:hidden"
