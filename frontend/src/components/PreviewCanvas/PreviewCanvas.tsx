@@ -2104,10 +2104,10 @@ export function PreviewCanvas({
           if (options?.isEditableCanvas && tool === 'brush') e.preventDefault();
         }}
         style={{ width: scaledW, height: scaledH, ...backdropStyle }}
-        className={`checker-bg relative shrink-0 select-none overflow-hidden rounded border-2 ${
+        className={`checker-bg relative shrink-0 select-none overflow-hidden rounded ring-2 ${
           options?.isEditableCanvas
-            ? 'border-emerald-400 shadow-[0_0_20px_rgba(16,185,129,0.2)]'
-            : 'border-slate-700'
+            ? 'ring-emerald-400 shadow-[0_0_20px_rgba(16,185,129,0.2)]'
+            : 'ring-slate-700'
         } ${cursorClass}`}
       >
         {renderBackdropLayer(scaledW, scaledH)}
@@ -2174,27 +2174,63 @@ export function PreviewCanvas({
           />
         )}
 
-        {/* 1x1 Pixel Grid Overlay — size-adaptive threshold, linear 0%->20%, locked 20% */}
+        {/* 1x1 Pixel Grid Overlay — SVG viewBox locked 1:1 to texture pixels (zero subpixel drift at fractional zoom) */}
         {showFineGrid && (
-          <div
-            className="pointer-events-none absolute inset-0 z-20"
-            style={{
-              backgroundImage: `linear-gradient(to right, rgba(255,255,255,${gridAlpha.toFixed(3)}) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,${gridAlpha.toFixed(3)}) 1px, transparent 1px)`,
-              backgroundSize: `${zoom}px ${zoom}px`,
-              mixBlendMode: 'difference',
-            }}
-          />
+          <svg
+            viewBox={`0 0 ${texture.width} ${texture.height}`}
+            width={scaledW}
+            height={scaledH}
+            shapeRendering="crispEdges"
+            className="pointer-events-none absolute top-0 left-0 z-20"
+            style={{ mixBlendMode: 'difference' }}
+          >
+            <defs>
+              <pattern
+                id={`pae-fine-grid-${surfaceKind}`}
+                width={1}
+                height={1}
+                patternUnits="userSpaceOnUse"
+              >
+                <path
+                  d="M 1 0 L 0 0 0 1"
+                  fill="none"
+                  stroke={`rgba(255,255,255,${gridAlpha.toFixed(3)})`}
+                  strokeWidth={1}
+                  vectorEffect="non-scaling-stroke"
+                />
+              </pattern>
+            </defs>
+            <rect width={texture.width} height={texture.height} fill={`url(#pae-fine-grid-${surfaceKind})`} />
+          </svg>
         )}
 
-        {/* Independent Tile/Block Auxiliary Grid (auto-sized + >=12px anti-moire guard) */}
+        {/* Independent Tile/Block Auxiliary Grid — SVG viewBox locked to texture coordinates */}
         {showTileGrid && (
-          <div
-            className="pointer-events-none absolute inset-0 z-20"
-            style={{
-              backgroundImage: `linear-gradient(to right, rgba(56, 189, 248, ${tileGridAlpha.toFixed(3)}) 1px, transparent 1px), linear-gradient(to bottom, rgba(56, 189, 248, ${tileGridAlpha.toFixed(3)}) 1px, transparent 1px)`,
-              backgroundSize: `${tileGridPx}px ${tileGridPx}px`,
-            }}
-          />
+          <svg
+            viewBox={`0 0 ${texture.width} ${texture.height}`}
+            width={scaledW}
+            height={scaledH}
+            shapeRendering="crispEdges"
+            className="pointer-events-none absolute top-0 left-0 z-20"
+          >
+            <defs>
+              <pattern
+                id={`pae-tile-grid-${surfaceKind}`}
+                width={resolvedTileStep}
+                height={resolvedTileStep}
+                patternUnits="userSpaceOnUse"
+              >
+                <path
+                  d={`M ${resolvedTileStep} 0 L 0 0 0 ${resolvedTileStep}`}
+                  fill="none"
+                  stroke={`rgba(56, 189, 248, ${tileGridAlpha.toFixed(3)})`}
+                  strokeWidth={1}
+                  vectorEffect="non-scaling-stroke"
+                />
+              </pattern>
+            </defs>
+            <rect width={texture.width} height={texture.height} fill={`url(#pae-tile-grid-${surfaceKind})`} />
+          </svg>
         )}
 
         {/* Shift+Click straight line guide (Aseprite-style) */}

@@ -16,6 +16,9 @@ _CODE_BLOCK_RE = re.compile(r"```(?:python|py)?[ \t]*\r?\n([\s\S]*?)```", re.IGN
 _UNCLOSED_FENCE_RE = re.compile(r"```(?:python|py)?[ \t]*\r?\n([\s\S]*)$", re.IGNORECASE)
 
 
+DEFAULT_SCRIPT_TIMEOUT = max(35, int(os.environ.get("PAE_SCRIPT_TIMEOUT", "90") or "90"))
+
+
 @dataclass
 class ScriptRunResult:
     ok: bool
@@ -25,6 +28,204 @@ class ScriptRunResult:
     diff_png_path: Path | None
     diff_stats: dict[str, Any]
     audit_issues: list[str]
+    fixed_code: str = ""
+    auto_fixes: list[str] | None = None
+
+
+def _replace_fullwidth_outside_strings(line: str) -> str:
+    """Replace full-width Chinese punctuation with ASCII equivalents outside string literals/comments."""
+    mapping = {"（": "(", "）": ")", "，": ",", "：": ":", "；": ";", "【": "[", "】": "]"}
+    out: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in line:
+        if quote:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch == "#":
+            out.append(line[len(out):])
+            break
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            continue
+        out.append(mapping.get(ch, ch))
+    return "".join(out)
+
+
+def _strip_code_part_and_comment(line: str) -> tuple[str, str]:
+    """Split a Python line into (code_part, comment_part) respecting string literals."""
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "#":
+            return line[:idx], line[idx:]
+    return line, ""
+
+
+def _fix_unmatched_closer_on_line(line: str, err_offset: int | None) -> str | None:
+    """Remove a single stray unmatched closing bracket ), ], or } on a line."""
+    code_part, comment_part = _strip_code_part_and_comment(line)
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    closers = {")", "]", "}"}
+    stack: list[tuple[str, int]] = []
+    unmatched_positions: list[int] = []
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(code_part):
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch in pairs:
+            stack.append((pairs[ch], idx))
+        elif ch in closers:
+            if stack and stack[-1][0] == ch:
+                stack.pop()
+            else:
+                unmatched_positions.append(idx)
+
+    if not unmatched_positions:
+        return None
+    # Pick the unmatched closer closest to SyntaxError.offset (1-indexed)
+    target_idx = unmatched_positions[-1]
+    if err_offset and err_offset > 0:
+        off0 = err_offset - 1
+        target_idx = min(unmatched_positions, key=lambda p: abs(p - off0))
+    new_code = code_part[:target_idx] + code_part[target_idx + 1 :]
+    return new_code + comment_part
+
+
+def _fix_missing_single_closer_on_line(line: str) -> str | None:
+    """Append a single missing closing bracket ), ], or } before comment if line has 1 unclosed opener."""
+    code_part, comment_part = _strip_code_part_and_comment(line)
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    closers = {")", "]", "}"}
+    stack: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in code_part:
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in closers and stack and stack[-1] == ch:
+            stack.pop()
+    if len(stack) == 1:
+        rstripped = code_part.rstrip()
+        trailing_ws = code_part[len(rstripped):]
+        return rstripped + stack[0] + trailing_ws + comment_part
+    return None
+
+
+def preflight_and_autofix_python(script_code: str) -> tuple[str, list[str], str | None]:
+    """Run compile() preflight check and deterministically auto-fix common LLM syntax slips.
+
+    Returns (possibly_fixed_code, list_of_applied_fix_notes, syntax_error_text_or_None).
+    """
+    code = (script_code or "").replace("\r\n", "\n")
+    fixes: list[str] = []
+
+    # Pass 0: strip stray markdown fence lines that leaked into the extracted block
+    raw_lines = code.split("\n")
+    cleaned_lines = [ln for ln in raw_lines if not re.match(r"^\s*```[\w-]*\s*$", ln)]
+    if len(cleaned_lines) != len(raw_lines):
+        code = "\n".join(cleaned_lines)
+        fixes.append("已自动清理残留的 Markdown 代码围栏")
+
+    for _ in range(6):
+        try:
+            compile(code, "<localization_script>", "exec")
+            return code, fixes, None
+        except SyntaxError as exc:
+            lines = code.split("\n")
+            lineno = exc.lineno or 0
+            if not (1 <= lineno <= len(lines)):
+                err_msg = f"SyntaxError: {exc.msg} (line {lineno})"
+                return code, fixes, err_msg
+
+            idx = lineno - 1
+            orig_line = lines[idx]
+            changed = False
+
+            # 1) Full-width Chinese punctuation outside strings
+            fw_fixed = _replace_fullwidth_outside_strings(orig_line)
+            if fw_fixed != orig_line:
+                lines[idx] = fw_fixed
+                code = "\n".join(lines)
+                fixes.append(f"第 {lineno} 行全角标点已自动转为半角")
+                changed = True
+
+            # 2) Unmatched extra closing bracket ), ], }
+            if not changed:
+                unm_fixed = _fix_unmatched_closer_on_line(orig_line, exc.offset)
+                if unm_fixed is not None and unm_fixed != orig_line:
+                    lines[idx] = unm_fixed
+                    code = "\n".join(lines)
+                    fixes.append(f"第 {lineno} 行多余括号已自动修复")
+                    changed = True
+
+            # 3) Missing single closing bracket on offending line or previous line
+            if not changed:
+                for cand_idx in (idx, idx - 1):
+                    if 0 <= cand_idx < len(lines):
+                        miss_fixed = _fix_missing_single_closer_on_line(lines[cand_idx])
+                        if miss_fixed is not None and miss_fixed != lines[cand_idx]:
+                            trial_lines = list(lines)
+                            trial_lines[cand_idx] = miss_fixed
+                            trial_code = "\n".join(trial_lines)
+                            try:
+                                compile(trial_code, "<localization_script>", "exec")
+                                code = trial_code
+                                fixes.append(f"第 {cand_idx + 1} 行缺少闭合括号已自动补全")
+                                changed = True
+                                break
+                            except SyntaxError:
+                                pass
+
+            if not changed:
+                caret = (" " * max(0, (exc.offset or 1) - 1) + "^") if exc.offset else ""
+                err_msg = f"SyntaxError: {exc.msg} (line {lineno})\n  {orig_line}\n  {caret}".rstrip()
+                return code, fixes, err_msg
+
+    # Final check after max passes
+    try:
+        compile(code, "<localization_script>", "exec")
+        return code, fixes, None
+    except SyntaxError as exc:
+        return code, fixes, f"SyntaxError: {exc.msg} (line {exc.lineno})"
 
 
 def extract_python_code(llm_response: str) -> str:
@@ -50,9 +251,10 @@ def execute_localization_script(
     output_png_path: Path,
     diff_png_path: Path,
     uv_slices: list[dict[str, Any]] | None = None,
-    timeout: int = 35,
+    timeout: int | None = None,
 ) -> ScriptRunResult:
-    """Write and execute a localization Python script in an isolated subprocess."""
+    """Preflight-compile, auto-fix simple syntax errors, and execute a localization script in a subprocess."""
+    effective_timeout = timeout if timeout is not None else DEFAULT_SCRIPT_TIMEOUT
     stripped = (script_code or "").strip()
     if not stripped or stripped in ("None", "null"):
         return ScriptRunResult(
@@ -63,11 +265,27 @@ def execute_localization_script(
             diff_png_path=None,
             diff_stats={},
             audit_issues=[],
+            fixed_code=script_code or "",
+            auto_fixes=[],
         )
 
+    fixed_code, auto_fixes, syntax_err = preflight_and_autofix_python(script_code)
     script_path.parent.mkdir(parents=True, exist_ok=True)
     output_png_path.parent.mkdir(parents=True, exist_ok=True)
-    script_path.write_text(script_code, encoding="utf-8")
+    script_path.write_text(fixed_code, encoding="utf-8")
+
+    if syntax_err is not None:
+        return ScriptRunResult(
+            ok=False,
+            stdout="",
+            stderr=f"Python 语法预检未通过（未启动执行）：\n{syntax_err}",
+            output_png_path=None,
+            diff_png_path=None,
+            diff_stats={},
+            audit_issues=[],
+            fixed_code=fixed_code,
+            auto_fixes=auto_fixes,
+        )
 
     env = os.environ.copy()
     env["INPUT_PNG"] = str(orig_png_path.resolve())
@@ -95,7 +313,7 @@ def execute_localization_script(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            timeout=effective_timeout,
         )
     except subprocess.TimeoutExpired as exc:
         stdout_str = (
@@ -106,11 +324,13 @@ def execute_localization_script(
         return ScriptRunResult(
             ok=False,
             stdout=stdout_str,
-            stderr=f"脚本执行超时（>{timeout}s）",
+            stderr=f"脚本执行超时（>{effective_timeout}s）",
             output_png_path=None,
             diff_png_path=None,
             diff_stats={},
             audit_issues=[],
+            fixed_code=fixed_code,
+            auto_fixes=auto_fixes,
         )
 
     if proc.returncode != 0:
@@ -122,6 +342,8 @@ def execute_localization_script(
             diff_png_path=None,
             diff_stats={},
             audit_issues=[],
+            fixed_code=fixed_code,
+            auto_fixes=auto_fixes,
         )
 
     if not output_png_path.exists():
@@ -133,6 +355,8 @@ def execute_localization_script(
             diff_png_path=None,
             diff_stats={},
             audit_issues=[],
+            fixed_code=fixed_code,
+            auto_fixes=auto_fixes,
         )
 
     try:
@@ -146,6 +370,8 @@ def execute_localization_script(
             diff_png_path=None,
             diff_stats={},
             audit_issues=[],
+            fixed_code=fixed_code,
+            auto_fixes=auto_fixes,
         )
 
     if int(diff_stats.get("changed_pixels") or 0) == 0:
@@ -161,6 +387,8 @@ def execute_localization_script(
             diff_png_path=None,
             diff_stats=diff_stats,
             audit_issues=[],
+            fixed_code=fixed_code,
+            auto_fixes=auto_fixes,
         )
 
     try:
@@ -176,4 +404,6 @@ def execute_localization_script(
         diff_png_path=diff_png_path,
         diff_stats=diff_stats,
         audit_issues=audit_issues,
+        fixed_code=fixed_code,
+        auto_fixes=auto_fixes,
     )

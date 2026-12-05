@@ -326,3 +326,34 @@ def test_auto_scan_text_boxes():
             client.delete(f"/api/projects/{pid}")
 
 
+def test_script_preflight_autofix():
+    from backend.ai.script_runner import preflight_and_autofix_python
+
+    # 1. Extra unmatched closing parenthesis
+    broken_extra = 'x = (1 + 2))\nprint("合成，成功")\n'
+    fixed, fixes, err = preflight_and_autofix_python(broken_extra)
+    assert err is None
+    assert fixed.splitlines()[0] == "x = (1 + 2)"
+    assert '"合成，成功"' in fixed
+    assert len(fixes) >= 1
+
+    # 2. Full-width punctuation outside strings fixed, inside strings untouched
+    broken_fw = 'print（"标题：合成"， 1）\n'
+    fixed2, fixes2, err2 = preflight_and_autofix_python(broken_fw)
+    assert err2 is None
+    assert fixed2.strip() == 'print("标题：合成", 1)'
+    assert len(fixes2) >= 1
+
+    # 3. Missing single closing bracket
+    broken_miss = 'vals = [1, 2, 3\nprint(vals)\n'
+    fixed3, fixes3, err3 = preflight_and_autofix_python(broken_miss)
+    assert err3 is None
+    assert "vals = [1, 2, 3]" in fixed3
+
+    # 4. Unfixable syntax error reports clear line & message before subprocess
+    bad = 'def broken(:\n    pass\n'
+    _, _, err4 = preflight_and_autofix_python(bad)
+    assert err4 is not None and "SyntaxError" in err4 and "line 1" in err4
+
+
+

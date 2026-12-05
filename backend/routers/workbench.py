@@ -50,6 +50,18 @@ def _is_truncated(finish_reason: str) -> bool:
     return (finish_reason or "").strip().lower() in ("length", "max_tokens")
 
 
+def _summarize_stderr(stderr: str, max_len: int = 240) -> str:
+    """Extract the most informative error summary line(s) from Python stderr for user-facing detail."""
+    lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    # Prefer the last 2 meaningful lines (typically exception type + message, or preflight syntax line)
+    tail = " | ".join(lines[-2:]) if len(lines) >= 2 and not lines[-1].startswith("^") else lines[-1]
+    if len(tail) > max_len:
+        return tail[:max_len] + "…"
+    return tail
+
+
 class AnnotationItem(BaseModel):
     x: int
     y: int
@@ -63,6 +75,7 @@ class GenerateBody(BaseModel):
     lang_keys: list[str] | None = None
     profile_id: str | None = None
     auto_retry_on_error: bool = True
+    max_retries: int = Field(default=3, ge=0, le=5)
     annotations: list[AnnotationItem] = Field(default_factory=list)
 
 
@@ -72,6 +85,7 @@ class RefineBody(BaseModel):
     current_script: str | None = None
     profile_id: str | None = None
     auto_retry_on_error: bool = True
+    max_retries: int = Field(default=3, ge=0, le=5)
 
 
 class RunScriptBody(BaseModel):
@@ -289,37 +303,57 @@ async def generate_localization(project_id: str, texture_id: str, body: Generate
     diff_png = v_dir / "diff.png"
 
     run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
+    if run_res.fixed_code:
+        script_code = run_res.fixed_code
+    if run_res.auto_fixes:
+        thinking_parts.append("[语法预检自动修复]\n" + "\n".join(f"- {f}" for f in run_res.auto_fixes))
     retried = False
+    retry_count = 0
 
-    # Optional single automatic retry on Python runtime/syntax error or 0-pixel no-op
-    if not run_res.ok and body.auto_retry_on_error:
-        retried = True
-        first_err = run_res.stderr.strip()
-        fix_prompt, _ = build_error_fix_request(script_code, run_res.stderr)
-        try:
-            fix_res = await call_vision_llm_detailed(profile, system_prompt, fix_prompt, images)
-            last_finish_reason = fix_res.finish_reason or last_finish_reason
-            if fix_res.thinking:
-                thinking_parts.append(f"[自动纠错重试思考]\n{fix_res.thinking}")
-            elif first_err:
-                thinking_parts.append(f"[自动纠错重试]\n首次执行报错：\n{first_err[:400]}")
-            fix_prose = _extract_prose_reply(fix_res.text)
-            if fix_prose:
-                reply_prose = fix_prose
-            script_code = extract_python_code(fix_res.text)
-            run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
-        except Exception:
-            pass
+    # Multi-round automatic retry (default up to 3 rounds) feeding back real stderr on each round
+    if not run_res.ok and body.auto_retry_on_error and body.max_retries > 0:
+        for attempt in range(1, body.max_retries + 1):
+            retried = True
+            retry_count = attempt
+            prev_err = run_res.stderr.strip()
+            fix_prompt, _ = build_error_fix_request(script_code, run_res.stderr)
+            try:
+                fix_res = await call_vision_llm_detailed(profile, system_prompt, fix_prompt, images if attempt == 1 else [])
+                last_finish_reason = fix_res.finish_reason or last_finish_reason
+                if fix_res.thinking:
+                    thinking_parts.append(f"[自动纠错第 {attempt} 轮思考]\n{fix_res.thinking}")
+                elif prev_err:
+                    thinking_parts.append(f"[自动纠错第 {attempt} 轮]\n上轮报错：\n{prev_err[:400]}")
+                fix_prose = _extract_prose_reply(fix_res.text)
+                if fix_prose:
+                    reply_prose = fix_prose
+                candidate_code = extract_python_code(fix_res.text)
+                if not candidate_code.strip():
+                    break
+                script_code = candidate_code
+                run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
+                if run_res.fixed_code:
+                    script_code = run_res.fixed_code
+                if run_res.auto_fixes:
+                    thinking_parts.append(f"[第 {attempt} 轮语法预检自动修复]\n" + "\n".join(f"- {f}" for f in run_res.auto_fixes))
+                if run_res.ok:
+                    break
+            except Exception as exc:
+                thinking_parts.append(f"[自动纠错第 {attempt} 轮调用失败]\n{exc}")
+                break
 
     combined_thinking = "\n\n".join(p for p in thinking_parts if p).strip()
 
     if not run_res.ok:
-        detail_msg = (
-            f"模型输出达到 max_tokens ({profile.max_tokens}) 上限被截断，导致 Python 脚本不完整。"
-            f"请在右上角「API 设置」中将 max_tokens 调大（建议 16384 或 32768）后重试。"
-            if _is_truncated(last_finish_reason)
-            else "AI 生成的脚本执行失败，您可以在脚本编辑器中查看报错并手动修改运行。"
-        )
+        err_summary = _summarize_stderr(run_res.stderr)
+        if _is_truncated(last_finish_reason):
+            detail_msg = (
+                f"模型输出达到 max_tokens ({profile.max_tokens}) 上限被截断，导致 Python 脚本不完整。"
+                f"请在右上角「API 设置」中将 max_tokens 调大（建议 16384 或 32768）后重试。"
+            )
+        else:
+            retry_note = f"（已自动纠错重试 {retry_count} 轮）" if retry_count > 0 else ""
+            detail_msg = f"AI 生成的脚本执行失败{retry_note}：{err_summary}" if err_summary else f"AI 生成的脚本执行失败{retry_note}，请在脚本编辑器中查看报错。"
         return {
             "ok": False,
             "script_code": script_code,
@@ -328,6 +362,7 @@ async def generate_localization(project_id: str, texture_id: str, body: Generate
             "thinking": combined_thinking,
             "reply_text": reply_prose,
             "retried": retried,
+            "retry_count": retry_count,
             "detail": detail_msg,
         }
 
@@ -409,35 +444,55 @@ async def refine_localization(project_id: str, texture_id: str, body: RefineBody
     diff_png = v_dir / "diff.png"
 
     run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
+    if run_res.fixed_code:
+        script_code = run_res.fixed_code
+    if run_res.auto_fixes:
+        thinking_parts.append("[语法预检自动修复]\n" + "\n".join(f"- {f}" for f in run_res.auto_fixes))
     retried = False
-    if not run_res.ok and body.auto_retry_on_error:
-        retried = True
-        first_err = run_res.stderr.strip()
-        fix_prompt, _ = build_error_fix_request(script_code, run_res.stderr)
-        try:
-            fix_res = await call_vision_llm_detailed(profile, system_prompt, fix_prompt, [])
-            last_finish_reason = fix_res.finish_reason or last_finish_reason
-            if fix_res.thinking:
-                thinking_parts.append(f"[自动纠错重试思考]\n{fix_res.thinking}")
-            elif first_err:
-                thinking_parts.append(f"[自动纠错重试]\n首次执行报错：\n{first_err[:400]}")
-            fix_prose = _extract_prose_reply(fix_res.text)
-            if fix_prose:
-                reply_prose = fix_prose
-            script_code = extract_python_code(fix_res.text)
-            run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
-        except Exception:
-            pass
+    retry_count = 0
+    if not run_res.ok and body.auto_retry_on_error and body.max_retries > 0:
+        for attempt in range(1, body.max_retries + 1):
+            retried = True
+            retry_count = attempt
+            prev_err = run_res.stderr.strip()
+            fix_prompt, _ = build_error_fix_request(script_code, run_res.stderr)
+            try:
+                fix_res = await call_vision_llm_detailed(profile, system_prompt, fix_prompt, [])
+                last_finish_reason = fix_res.finish_reason or last_finish_reason
+                if fix_res.thinking:
+                    thinking_parts.append(f"[自动纠错第 {attempt} 轮思考]\n{fix_res.thinking}")
+                elif prev_err:
+                    thinking_parts.append(f"[自动纠错第 {attempt} 轮]\n上轮报错：\n{prev_err[:400]}")
+                fix_prose = _extract_prose_reply(fix_res.text)
+                if fix_prose:
+                    reply_prose = fix_prose
+                candidate_code = extract_python_code(fix_res.text)
+                if not candidate_code.strip():
+                    break
+                script_code = candidate_code
+                run_res = execute_localization_script(script_code, script_path, orig_path, out_png, diff_png, uv_slices)
+                if run_res.fixed_code:
+                    script_code = run_res.fixed_code
+                if run_res.auto_fixes:
+                    thinking_parts.append(f"[第 {attempt} 轮语法预检自动修复]\n" + "\n".join(f"- {f}" for f in run_res.auto_fixes))
+                if run_res.ok:
+                    break
+            except Exception as exc:
+                thinking_parts.append(f"[自动纠错第 {attempt} 轮调用失败]\n{exc}")
+                break
 
     combined_thinking = "\n\n".join(p for p in thinking_parts if p).strip()
 
     if not run_res.ok:
-        detail_msg = (
-            f"模型输出达到 max_tokens ({profile.max_tokens}) 上限被截断，导致返修脚本不完整。"
-            f"请在右上角「API 设置」中将 max_tokens 调大（建议 16384 或 32768）后重试。"
-            if _is_truncated(last_finish_reason)
-            else "返修脚本执行失败，请在脚本编辑器中检查错误。"
-        )
+        err_summary = _summarize_stderr(run_res.stderr)
+        if _is_truncated(last_finish_reason):
+            detail_msg = (
+                f"模型输出达到 max_tokens ({profile.max_tokens}) 上限被截断，导致返修脚本不完整。"
+                f"请在右上角「API 设置」中将 max_tokens 调大（建议 16384 或 32768）后重试。"
+            )
+        else:
+            retry_note = f"（已自动纠错重试 {retry_count} 轮）" if retry_count > 0 else ""
+            detail_msg = f"返修脚本执行失败{retry_note}：{err_summary}" if err_summary else f"返修脚本执行失败{retry_note}，请在脚本编辑器中检查错误。"
         return {
             "ok": False,
             "script_code": script_code,
@@ -446,6 +501,7 @@ async def refine_localization(project_id: str, texture_id: str, body: RefineBody
             "thinking": combined_thinking,
             "reply_text": reply_prose,
             "retried": retried,
+            "retry_count": retry_count,
             "detail": detail_msg,
         }
 
@@ -494,12 +550,13 @@ def run_manual_script(project_id: str, texture_id: str, body: RunScriptBody):
 
     run_res = execute_localization_script(body.script_code, script_path, orig_path, out_png, diff_png, uv_slices)
     if not run_res.ok:
+        err_summary = _summarize_stderr(run_res.stderr)
         return {
             "ok": False,
-            "script_code": body.script_code,
+            "script_code": run_res.fixed_code or body.script_code,
             "stdout": run_res.stdout,
             "stderr": run_res.stderr,
-            "detail": "脚本执行失败",
+            "detail": f"脚本执行失败：{err_summary}" if err_summary else "脚本执行失败",
         }
 
     version = _save_version_snapshot(

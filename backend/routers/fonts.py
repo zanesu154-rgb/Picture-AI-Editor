@@ -93,11 +93,18 @@ async def upload_font(file: UploadFile = File(...)):
 
 async def _download_single_preset(preset: dict[str, Any]) -> dict[str, Any]:
     ensure_dirs()
-    urls: list[str] = preset.get("download_urls") or []
+    raw_urls: list[str] = preset.get("download_urls") or []
+    # Expand GitHub release/raw URLs with mirror fallbacks for slow/blocked direct connections
+    urls: list[str] = []
+    for u in raw_urls:
+        urls.append(u)
+        if u.startswith("https://github.com/") or u.startswith("https://raw.githubusercontent.com/"):
+            urls.append(f"https://ghfast.top/{u}")
+            urls.append(f"https://gh-proxy.com/{u}")
     match_sub = preset.get("archive_match", "").lower()
     last_err = ""
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+    async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
         for url in urls:
             try:
                 resp = await client.get(url)
