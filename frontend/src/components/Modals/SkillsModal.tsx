@@ -51,6 +51,7 @@ export function SkillsModal({ open, onClose }: Props) {
   const [pubBusy, setPubBusy] = useState(false);
   const [hoverStar, setHoverStar] = useState(0);
   const [installingId, setInstallingId] = useState<string | null>(null);
+  const [conflictSkill, setConflictSkill] = useState<CommunitySkillItem | null>(null);
 
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -229,16 +230,40 @@ export function SkillsModal({ open, onClose }: Props) {
     setCommunitySkills((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
   };
 
-  const handleInstallCommunity = async (item: CommunitySkillItem) => {
+  const handleInstallCommunity = async (
+    item: CommunitySkillItem,
+    conflictMode: 'error' | 'rename' | 'overwrite' = 'error'
+  ) => {
+    // Client-side pre-check: if a local SKILL with the same filename exists and user hasn't chosen yet, prompt first
+    if (
+      conflictMode === 'error' &&
+      skills.some((s) => s.filename.toLowerCase() === item.filename.toLowerCase())
+    ) {
+      setConflictSkill(item);
+      setErr('');
+      return;
+    }
     setInstallingId(item.id);
     setErr('');
     try {
-      const res = await api.installCommunitySkill(item.id);
+      const res = await api.installCommunitySkill(item.id, conflictMode);
       updateCommItem(res.skill);
+      setConflictSkill(null);
       await loadLocal();
-      setMsg(`已安装并启用「${res.installed_filename}」，可在「本地规范」中随时查看或编辑`);
+      setMsg(
+        conflictMode === 'rename'
+          ? `已保留原文件，并将社区 SKILL 另存安装为「${res.installed_filename}」`
+          : conflictMode === 'overwrite'
+            ? `已覆盖替换并启用「${res.installed_filename}」`
+            : `已安装并启用「${res.installed_filename}」，可在「本地规范」中随时查看或编辑`
+      );
     } catch (ex) {
-      setErr((ex as Error).message);
+      const message = (ex as Error).message;
+      if (message.includes('本地已存在同名规范')) {
+        setConflictSkill(item);
+      } else {
+        setErr(message);
+      }
     } finally {
       setInstallingId(null);
     }
@@ -729,7 +754,7 @@ export function SkillsModal({ open, onClose }: Props) {
                             <Download className="h-3.5 w-3.5" /> 下载 .md
                           </button>
                           <button
-                            onClick={() => void handleInstallCommunity(activeComm)}
+                            onClick={() => void handleInstallCommunity(activeComm, 'error')}
                             disabled={installingId === activeComm.id}
                             className="flex items-center gap-1 rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
                           >
@@ -742,6 +767,36 @@ export function SkillsModal({ open, onClose }: Props) {
                           </button>
                         </div>
                       </div>
+
+                      {conflictSkill?.id === activeComm.id && (
+                        <div className="mt-2 rounded-md border border-amber-500/50 bg-amber-500/12 p-2.5 text-xs">
+                          <div className="font-medium text-amber-200">
+                            本地已存在同名规范 <code className="rounded bg-slate-900/70 px-1 text-amber-300">{activeComm.filename}</code>，默认保留原文件不覆盖：
+                          </div>
+                          <div className="mt-2 flex flex-wrap items-center gap-2">
+                            <button
+                              onClick={() => void handleInstallCommunity(activeComm, 'rename')}
+                              disabled={installingId === activeComm.id}
+                              className="rounded-md bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                            >
+                              保留原文件并另存安装（推荐）
+                            </button>
+                            <button
+                              onClick={() => void handleInstallCommunity(activeComm, 'overwrite')}
+                              disabled={installingId === activeComm.id}
+                              className="rounded-md border border-rose-500/60 bg-rose-500/20 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/35 disabled:opacity-50"
+                            >
+                              明确覆盖替换原文件
+                            </button>
+                            <button
+                              onClick={() => setConflictSkill(null)}
+                              className="rounded-md bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-700"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     <div className="mb-1 text-[11px] font-medium text-slate-400">SKILL.md 内容预览</div>

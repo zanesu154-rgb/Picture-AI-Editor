@@ -485,10 +485,14 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  installCommunitySkill: (skillId: string) =>
+  installCommunitySkill: (skillId: string, conflictMode: 'error' | 'rename' | 'overwrite' = 'error') =>
     req<{ ok: boolean; installed_filename: string; skill: CommunitySkillItem }>(
       `/api/skills/community/${encodeURIComponent(skillId)}/install`,
-      { method: 'POST' }
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conflict_mode: conflictMode }),
+      }
     ),
   downloadCommunitySkill: (skillId: string) =>
     req<{ ok: boolean; skill: CommunitySkillItem }>(

@@ -214,12 +214,42 @@ def test_community_skill_marketplace_flow():
             r2 = client.post(f"/api/skills/community/{sid}/rate", headers=h_b, json={"score": 3}).json()
             assert r2["avg_rating"] == 4.0 and r2["rating_count"] == 2 and r2["my_rating"] == 3
 
-            # Install + Download both increment download count
+            # First install succeeds when local file doesn't exist
             ins = client.post(f"/api/skills/community/{sid}/install", headers=h_b).json()
-            assert ins["ok"] and ins["skill"]["downloads"] == 1
+            assert ins["ok"] and ins["installed_filename"] == "auto-box-test.md" and ins["skill"]["downloads"] == 1
+
+            # Modify local file, then try default install -> MUST fail 409 without overwriting!
+            client.post("/api/skills", json={"filename": "auto-box-test.md", "content": "# MY EDITS\n", "enabled": True})
+            r_conflict = client.post(f"/api/skills/community/{sid}/install", headers=h_b)
+            assert r_conflict.status_code == 409
+            local_skills = {s["filename"]: s["content"] for s in client.get("/api/skills").json()}
+            assert local_skills["auto-box-test.md"] == "# MY EDITS\n"
+
+            # conflict_mode='rename' keeps original untouched and saves renamed copy
+            ins_rename = client.post(
+                f"/api/skills/community/{sid}/install",
+                headers=h_b,
+                json={"conflict_mode": "rename"},
+            ).json()
+            assert ins_rename["ok"] and ins_rename["installed_filename"] == "auto-box-test-community.md"
+            local_skills = {s["filename"]: s["content"] for s in client.get("/api/skills").json()}
+            assert local_skills["auto-box-test.md"] == "# MY EDITS\n"
+            assert "keep icons safe" in local_skills["auto-box-test-community.md"]
+
+            # conflict_mode='overwrite' explicitly replaces original
+            ins_over = client.post(
+                f"/api/skills/community/{sid}/install",
+                headers=h_b,
+                json={"conflict_mode": "overwrite"},
+            ).json()
+            assert ins_over["ok"] and ins_over["installed_filename"] == "auto-box-test.md"
+            local_skills = {s["filename"]: s["content"] for s in client.get("/api/skills").json()}
+            assert "keep icons safe" in local_skills["auto-box-test.md"]
+
             dl = client.post(f"/api/skills/community/{sid}/download", headers=h_b).json()
-            assert dl["ok"] and dl["skill"]["downloads"] == 2
+            assert dl["ok"] and dl["skill"]["downloads"] == 4
         finally:
             client.delete(f"/api/skills/community/{sid}", headers=h_a)
             client.delete("/api/skills/auto-box-test.md")
+            client.delete("/api/skills/auto-box-test-community.md")
 

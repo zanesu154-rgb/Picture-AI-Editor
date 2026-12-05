@@ -36,11 +36,26 @@ class CommunitySkillRateBody(BaseModel):
     score: int = Field(..., ge=1, le=5)
 
 
+class CommunitySkillInstallBody(BaseModel):
+    conflict_mode: str = Field(default="error", pattern="^(error|rename|overwrite)$")
+
+
 def _safe_md_name(filename: str) -> str:
     clean = Path(filename).name.strip()
     if not clean.lower().endswith(".md"):
         clean += ".md"
     return clean
+
+
+def _unique_community_md_name(filename: str) -> str:
+    base = _safe_md_name(filename)
+    stem = Path(base).stem
+    cand = f"{stem}-community.md"
+    idx = 2
+    while (SKILLS_DIR / cand).exists():
+        cand = f"{stem}-community-{idx}.md"
+        idx += 1
+    return cand
 
 
 def _get_enabled_map() -> dict[str, bool]:
@@ -159,16 +174,28 @@ def publish_community_skill(
 @router.post("/community/{skill_id}/install")
 def install_community_skill(
     skill_id: str,
+    body: CommunitySkillInstallBody | None = None,
     x_pae_client_id: str | None = Header(default=None, alias="X-PAE-Client-ID"),
 ):
     ensure_dirs()
     rater_id = sanitize_client_id(x_pae_client_id)
+    mode = body.conflict_mode if body else "error"
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM community_skills WHERE id = ?", (skill_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="社区 SKILL 不存在")
         fname = _safe_md_name(row["filename"])
-        (SKILLS_DIR / fname).write_text(row["content"], encoding="utf-8")
+        target = SKILLS_DIR / fname
+        if target.exists():
+            if mode == "error":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"本地已存在同名规范「{fname}」，为保护你的修改默认不覆盖，请选择「保留原文件另存」或明确「覆盖替换」",
+                )
+            if mode == "rename":
+                fname = _unique_community_md_name(fname)
+                target = SKILLS_DIR / fname
+        target.write_text(row["content"], encoding="utf-8")
         conn.execute(
             """
             INSERT INTO skill_states (filename, enabled, updated_at)
