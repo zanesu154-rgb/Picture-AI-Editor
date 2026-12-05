@@ -375,13 +375,21 @@ def execute_localization_script(
         )
 
     if int(diff_stats.get("changed_pixels") or 0) == 0:
+        has_try_except = bool(re.search(r"^\s*except\b", fixed_code, re.MULTILINE))
+        diag = (
+            "【审计诊断】检测到脚本中含有 try/except，高度疑似吞掉了渲染异常后直接保存了未修改的原图！"
+            "请立即删除所有 try/except 包裹，直接执行擦除与绘制代码，让真实错误暴露并修复。"
+            if has_try_except
+            else "【审计诊断】脚本正常退出但未改动任何像素：请检查是否误将原图 orig_img/orig_arr 传给了 save_image，"
+            "或修改 out_arr 后忘记通过 Image.fromarray(out_arr, 'RGBA') 转成新图再绘制保存。"
+        )
         return ScriptRunResult(
             ok=False,
             stdout=proc.stdout,
             stderr=(
                 (proc.stderr + "\n" if proc.stderr else "")
-                + "脚本正常退出且写入了 OUTPUT_PNG，但输出图像与原图完全相同（0 像素改动）。"
-                + "请勿使用 try/except 静默吞掉渲染异常并保存原图，请确保实际擦除英文并绘制了中文像素文字。"
+                + "脚本正常退出且写入了 OUTPUT_PNG，但输出图像与原图完全相同（0 像素改动）。\n"
+                + diag
             ),
             output_png_path=None,
             diff_png_path=None,

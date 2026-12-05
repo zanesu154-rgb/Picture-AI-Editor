@@ -381,5 +381,17 @@ def test_script_preflight_autofix():
     _, _, err4 = preflight_and_autofix_python(bad)
     assert err4 is not None and "SyntaxError" in err4 and "line 1" in err4
 
+    # 5. Gradient compatibility aliases & pinpoint retry diagnostics
+    from backend.pixel_toolkit import C_CREAM_GRAD, C_ORANGE_GRAD, CREAM_GRAD, ORANGE_GRAD
+    from backend.ai.prompt_builder import build_error_fix_request
+
+    assert C_CREAM_GRAD == CREAM_GRAD and C_ORANGE_GRAD == ORANGE_GRAD
+
+    fix_grad, _ = build_error_fix_request("from pixel_toolkit import C_CREAM_GRAD", "ImportError: cannot import name 'C_CREAM_GRAD'")
+    assert "没有 `C_` 前缀" in fix_grad
+
+    fix_zero, _ = build_error_fix_request("try:\n    pass\nexcept Exception:\n    pass", "0 像素改动")
+    assert "try/except" in fix_zero and "吞掉" in fix_zero
+
 
 

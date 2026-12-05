@@ -35,7 +35,45 @@ You can directly `from pixel_toolkit import ...`:
 - `sample_text_style(orig_arr, (x0,y0,x1,y1))` -> `{"tight_box": (tx0,ty0,tx1,ty1), "fg_rgba": (r,g,b,a), "bg_rgba": (r,g,b,a), "bg_mode": "transparent"|"inpaint", "text_pixel_count": int}` (auto-snaps to exact English text bbox & samples exact text color!)
 - `restore_background(out_arr, orig_arr, (x0,y0,x1,y1), sample_box=None, mode="inpaint"|"transparent"|"tile"|"median")` (use `mode="inpaint"` for parchment/textured/solid backgrounds — seamlessly fills from immediate 2px border ring without risking copying icons!)
 - `clean_edge_shadow_pixels(arr, col_x=255, shadow_rgb=(60,30,47))`
-- Colors: `C_WHITE`, `C_BLACK`, `C_SHADOW`, `C_ORANGE`, `C_BRIGHT`, `C_BLUE`, `C_GREEN`, `CREAM_GRAD`, `ORANGE_GRAD`
+- Solid colors (`C_` prefix): `C_WHITE`, `C_BLACK`, `C_SHADOW`, `C_ORANGE`, `C_BRIGHT`, `C_BLUE`, `C_GREEN`
+- Gradient pairs (NO `C_` prefix — `CREAM_GRAD`, `ORANGE_GRAD`; `C_CREAM_GRAD` / `C_ORANGE_GRAD` aliases are also exported for safety)
+
+### Recommended Script Skeleton (fill in `ITEMS` directly — avoids syntax/API mistakes!)
+```python
+import os
+from PIL import Image
+from pixel_toolkit import (
+    load_image, save_image, load_fusion_fonts,
+    sample_text_style, restore_background,
+    draw_bl, draw_wrapped,
+)
+
+orig_img, orig_arr = load_image(os.environ["INPUT_PNG"])
+out_arr = orig_arr.copy()
+fonts = load_fusion_fonts()  # keys: 8, 10, 12, 16, 20, 24, 36
+
+# Each entry: (x0, y0, x1, y1, zh_text, font_size, wrap_bool)
+ITEMS = [
+    # (12, 20, 80, 32, "合成", 10, False),
+]
+
+planned = []
+for x0, y0, x1, y1, zh, size, wrap in ITEMS:
+    st = sample_text_style(orig_arr, (x0, y0, x1, y1))
+    tx0, ty0, tx1, ty1 = st["tight_box"]
+    restore_background(out_arr, orig_arr, (tx0, ty0, tx1, ty1), mode=st["bg_mode"])
+    planned.append((tx0, ty0, tx1, ty1, zh, size, wrap, st["fg_rgba"]))
+
+out_img = Image.fromarray(out_arr, mode="RGBA")
+for tx0, ty0, tx1, ty1, zh, size, wrap, fg_rgba in planned:
+    font = fonts[size]
+    if wrap:
+        draw_wrapped(out_img, (tx0, ty0), zh, font, max_w=max(12, tx1 - tx0), fill=fg_rgba, shadow=None, lh=size + 1)
+    else:
+        draw_bl(out_img, (tx0, ty0), zh, font, fill=fg_rgba, shadow=None)
+
+save_image(out_img, os.environ["OUTPUT_PNG"])
+```
 
 STRICT OUTPUT REQUIREMENT:
 1. Output ONE complete, self-contained, immediately runnable Python script inside a ```python ... ``` fenced block.
@@ -400,9 +438,71 @@ def build_refinement_request(
     return user_text, images
 
 
-def build_error_fix_request(current_script: str, stderr_log: str) -> tuple[str, list[ImageInput]]:
-    user_text = f"""你刚才生成的 Python 渲染脚本在本地执行时发生错误，请修复并返回完整可运行的 ```python ... ``` 脚本。
+def _diagnose_script_error(current_script: str, stderr_log: str) -> list[str]:
+    """Generate pinpoint 'what went wrong -> exact correct usage' hints for LLM auto-retry."""
+    import re as _re
 
+    err = stderr_log or ""
+    code = current_script or ""
+    hints: list[str] = []
+
+    if "C_CREAM_GRAD" in err or "C_ORANGE_GRAD" in err or ("GRAD" in err and ("ImportError" in err or "NameError" in err)):
+        hints.append(
+            "渐变色常量名**没有 `C_` 前缀**：正确写法是 `CREAM_GRAD`、`ORANGE_GRAD`（纯色常量才有 `C_` 前缀：`C_WHITE, C_BLACK, C_SHADOW, C_ORANGE, C_BRIGHT, C_BLUE, C_GREEN`）。"
+        )
+    elif "ImportError" in err or "cannot import name" in err:
+        hints.append(
+            "`from pixel_toolkit import ...` 导入了不存在的名称。可用导出仅为：`load_image, save_image, get_font, load_fusion_fonts, sample_text_style, restore_background, draw_bl, draw_bl_gradient, draw_wrapped, text_width, wrap_lines, find_actual_y0, restore_stat_row, protect_columns, clean_edge_shadow_pixels, C_WHITE, C_BLACK, C_SHADOW, C_ORANGE, C_BRIGHT, C_BLUE, C_GREEN, CREAM_GRAD, ORANGE_GRAD`。"
+        )
+
+    if "multiple values for" in err or "keyword argument repeated" in err:
+        hints.append(
+            "同一参数不能既按位置传又按关键字传。请严格对照签名：\n"
+            "  - `draw_bl(img, (x, y), text, font, fill, shadow=None, anchor=None, shadow_offset=(-1, 1))`\n"
+            "  - `draw_bl_gradient(img, (x, y), text, font, top_rgb, bot_rgb, shadow=None, anchor=None, shadow_offset=(-1, 1))`\n"
+            "  - `draw_wrapped(img, (x, y), text, font, max_w, fill=C_ORANGE, shadow=None, lh=11, shadow_offset=(-1, 1))`\n"
+            "  - `restore_background(out_arr, orig_arr, (x0, y0, x1, y1), sample_box=None, mode='inpaint')`"
+        )
+
+    if "unexpected keyword argument" in err:
+        hints.append(
+            "传入了函数不支持的关键字参数。注意：`draw_bl` 颜色参数叫 `fill`（不是 `color`），换行行高叫 `lh`（不是 `line_height`），擦除背景用 `restore_background(out_arr, orig_arr, (x0,y0,x1,y1), mode='inpaint')`。"
+        )
+
+    if "0 像素改动" in err or "完全相同" in err:
+        if _re.search(r"^\s*except\b", code, _re.MULTILINE):
+            hints.append(
+                "**检测到脚本中有 `try/except`，疑似吞掉了渲染异常后直接保存了原图！** 请立即删除所有 `try/except`，并检查其中的坐标/字体/API 调用。"
+            )
+        else:
+            hints.append(
+                "脚本未修改任何像素：请确认你是先把修改后的 `out_arr` 用 `out_img = Image.fromarray(out_arr, mode='RGBA')` 转成新图、在 `out_img` 上绘制中文，最后 `save_image(out_img, os.environ['OUTPUT_PNG'])`（切勿保存成 `orig_img`）。"
+            )
+
+    if "KeyError" in err and "fonts" in code:
+        hints.append(
+            "`load_fusion_fonts()` 返回的字号键仅有 `{8, 10, 12, 16, 20, 24, 36}`；如需其他字号请用 `get_font('10px', size=目标字号)`。"
+        )
+
+    if "SyntaxError" in err or "IndentationError" in err:
+        hints.append(
+            "存在语法/缩进错误：请仔细检查报错行号的括号配对、引号闭合与冒号，只修正出错位置，不要顺手改坏其他正确行。"
+        )
+
+    return hints
+
+
+def build_error_fix_request(current_script: str, stderr_log: str) -> tuple[str, list[ImageInput]]:
+    hints = _diagnose_script_error(current_script, stderr_log)
+    hint_section = ""
+    if hints:
+        hint_section = (
+            "\n### 错因诊断与正确写法（请严格按以下提示定点修改）\n"
+            + "\n".join(f"- {h}" for h in hints)
+            + "\n"
+        )
+    user_text = f"""你刚才生成的 Python 渲染脚本在本地执行时发生错误，请定点修复并返回完整可运行的 ```python ... ``` 脚本（禁止用 `try/except` 掩盖错误）。
+{hint_section}
 ### 执行报错信息
 ```text
 {stderr_log[:3000]}

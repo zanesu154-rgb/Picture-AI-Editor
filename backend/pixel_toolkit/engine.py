@@ -27,6 +27,9 @@ C_GREEN = (93, 168, 58, 255)
 
 CREAM_GRAD = ((255, 250, 207), (255, 235, 159))
 ORANGE_GRAD = ((227, 120, 64), (205, 94, 70))
+# Compatibility aliases for models that assume all color constants carry the C_ prefix
+C_CREAM_GRAD = CREAM_GRAD
+C_ORANGE_GRAD = ORANGE_GRAD
 
 LEADING_PUNCT = set("，。、：；！？）》」】")
 
