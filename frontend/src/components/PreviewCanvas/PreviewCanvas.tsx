@@ -1160,6 +1160,71 @@ export function PreviewCanvas({
     [texture, scanningText, scanMode, projectId, selectedProfileId, commitFloatingPaste, onAddAnnotation]
   );
 
+  const startSelectionHandleDrag = useCallback(
+    (
+      e: React.PointerEvent,
+      idx: number,
+      mode: 'move' | 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se'
+    ) => {
+      if (!texture) return;
+      const orig = selections[idx];
+      if (!orig) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const texW = texture.width;
+      const texH = texture.height;
+      const curZoom = zoom;
+      const origX1 = orig.x + orig.w;
+      const origY1 = orig.y + orig.h;
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = Math.round((ev.clientX - startX) / curZoom);
+        const dy = Math.round((ev.clientY - startY) / curZoom);
+        let nx0 = orig.x;
+        let ny0 = orig.y;
+        let nx1 = origX1;
+        let ny1 = origY1;
+
+        if (mode === 'move') {
+          nx0 = Math.max(0, Math.min(texW - orig.w, orig.x + dx));
+          ny0 = Math.max(0, Math.min(texH - orig.h, orig.y + dy));
+          nx1 = nx0 + orig.w;
+          ny1 = ny0 + orig.h;
+        } else {
+          if (mode.includes('w')) {
+            nx0 = Math.max(0, Math.min(origX1 - 1, orig.x + dx));
+          }
+          if (mode.includes('e')) {
+            nx1 = Math.max(orig.x + 1, Math.min(texW, origX1 + dx));
+          }
+          if (mode.includes('n')) {
+            ny0 = Math.max(0, Math.min(origY1 - 1, orig.y + dy));
+          }
+          if (mode.includes('s')) {
+            ny1 = Math.max(orig.y + 1, Math.min(texH, origY1 + dy));
+          }
+        }
+
+        setSelections((prev) =>
+          prev.map((r, i) => (i === idx ? { x: nx0, y: ny0, w: nx1 - nx0, h: ny1 - ny0 } : r))
+        );
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [texture, selections, zoom]
+  );
+
   // Keyboard shortcuts (Aseprite-style pixel-art bindings)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -2296,24 +2361,75 @@ export function PreviewCanvas({
               }}
               className="pointer-events-none absolute z-30 border-2 border-dashed border-sky-400 bg-sky-400/12"
             >
-              <span className="pointer-events-auto absolute -top-5 left-0 flex items-center gap-1 whitespace-nowrap rounded bg-sky-600/95 px-1 py-0.5 font-mono text-[10px] font-medium text-white shadow">
+              {/* Draggable top label (move box) + × button (remove box) */}
+              <span
+                onPointerDown={(e) => startSelectionHandleDrag(e, idx, 'move')}
+                onMouseDown={(e) => e.stopPropagation()}
+                title="拖动移动此选区，或拖动边框/四角微调大小"
+                className="pointer-events-auto absolute -top-5 left-0 flex cursor-move items-center gap-1 whitespace-nowrap rounded bg-sky-600/95 px-1 py-0.5 font-mono text-[10px] font-medium text-white shadow select-none"
+              >
                 <span>
                   {selections.length > 1 ? `#${idx + 1} ` : ''}
                   {rect.w}×{rect.h}
                 </span>
                 <button
                   type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     setSelections((prev) => prev.filter((_, i) => i !== idx));
                   }}
                   title="移除此选区"
-                  className="ml-0.5 rounded hover:bg-sky-800/90"
+                  className="ml-0.5 cursor-pointer rounded hover:bg-sky-800/90"
                 >
                   <X className="h-2.5 w-2.5" />
                 </button>
               </span>
+
+              {/* 4 edge resize hit-strips */}
+              <div
+                onPointerDown={(e) => startSelectionHandleDrag(e, idx, 'n')}
+                onMouseDown={(e) => e.stopPropagation()}
+                className="pointer-events-auto absolute -top-1 right-1 left-1 h-2 cursor-ns-resize"
+              />
+              <div
+                onPointerDown={(e) => startSelectionHandleDrag(e, idx, 's')}
+                onMouseDown={(e) => e.stopPropagation()}
+                className="pointer-events-auto absolute right-1 -bottom-1 left-1 h-2 cursor-ns-resize"
+              />
+              <div
+                onPointerDown={(e) => startSelectionHandleDrag(e, idx, 'w')}
+                onMouseDown={(e) => e.stopPropagation()}
+                className="pointer-events-auto absolute top-1 bottom-1 -left-1 w-2 cursor-ew-resize"
+              />
+              <div
+                onPointerDown={(e) => startSelectionHandleDrag(e, idx, 'e')}
+                onMouseDown={(e) => e.stopPropagation()}
+                className="pointer-events-auto absolute top-1 -right-1 bottom-1 w-2 cursor-ew-resize"
+              />
+
+              {/* 4 corner resize handles */}
+              <div
+                onPointerDown={(e) => startSelectionHandleDrag(e, idx, 'nw')}
+                onMouseDown={(e) => e.stopPropagation()}
+                className="pointer-events-auto absolute -top-1 -left-1 h-2 w-2 cursor-nwse-resize rounded-xs border border-slate-950 bg-sky-300 shadow"
+              />
+              <div
+                onPointerDown={(e) => startSelectionHandleDrag(e, idx, 'ne')}
+                onMouseDown={(e) => e.stopPropagation()}
+                className="pointer-events-auto absolute -top-1 -right-1 h-2 w-2 cursor-nesw-resize rounded-xs border border-slate-950 bg-sky-300 shadow"
+              />
+              <div
+                onPointerDown={(e) => startSelectionHandleDrag(e, idx, 'sw')}
+                onMouseDown={(e) => e.stopPropagation()}
+                className="pointer-events-auto absolute -bottom-1 -left-1 h-2 w-2 cursor-nesw-resize rounded-xs border border-slate-950 bg-sky-300 shadow"
+              />
+              <div
+                onPointerDown={(e) => startSelectionHandleDrag(e, idx, 'se')}
+                onMouseDown={(e) => e.stopPropagation()}
+                className="pointer-events-auto absolute -right-1 -bottom-1 h-2 w-2 cursor-nwse-resize rounded-xs border border-slate-950 bg-sky-300 shadow"
+              />
             </div>
           ))}
 
