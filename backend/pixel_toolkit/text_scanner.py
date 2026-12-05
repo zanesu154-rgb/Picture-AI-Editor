@@ -369,8 +369,19 @@ def detect_text_boxes_local(arr: np.ndarray, max_boxes: int = 80) -> list[dict[s
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 
-def parse_llm_text_boxes(raw_text: str, img_w: int, img_h: int) -> list[dict[str, Any]]:
-    """Extract and sanitize text boxes JSON array from Vision LLM output."""
+def parse_llm_text_boxes(
+    raw_text: str,
+    img_w: int,
+    img_h: int,
+    arr: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
+    """Extract and sanitize text boxes JSON array from Vision LLM output.
+
+    Supports:
+    - Standard 0..1000 normalized `box_2d: [ymin, xmin, ymax, xmax]` (Gemini native grounding)
+    - Pixel-space `{x, y, w, h}` or `{x0, y0, x1, y1}` (with automatic 0..1000 scale rescue if
+      the model accidentally emitted 0..1000 coordinates in x/y/w/h fields).
+    """
     text = (raw_text or "").strip()
     if not text:
         return []
@@ -378,7 +389,6 @@ def parse_llm_text_boxes(raw_text: str, img_w: int, img_h: int) -> list[dict[str
     candidates: list[str] = []
     for m in _JSON_FENCE_RE.finditer(text):
         candidates.append(m.group(1).strip())
-    # Also try raw bracket slice
     lb = text.find("[")
     rb = text.rfind("]")
     if lb != -1 and rb > lb:
@@ -402,37 +412,106 @@ def parse_llm_text_boxes(raw_text: str, img_w: int, img_h: int) -> list[dict[str
         return []
 
     out: list[dict[str, Any]] = []
+    from_xywh_raw: list[dict[str, Any]] = []
+
     for item in parsed:
         if not isinstance(item, dict):
             continue
+        box_2d = item.get("box_2d") or item.get("bbox")
+        if isinstance(box_2d, (list, tuple)) and len(box_2d) == 4:
+            try:
+                ymin, xmin, ymax, xmax = (float(v) for v in box_2d)
+            except (TypeError, ValueError):
+                continue
+            if ymax <= ymin or xmax <= xmin:
+                continue
+            # Support both 0..1 and 0..1000 normalized scales
+            scale = 1.0 if max(ymin, xmin, ymax, xmax) <= 1.0 else 1000.0
+            x0 = int(round(xmin * img_w / scale))
+            y0 = int(round(ymin * img_h / scale))
+            x1 = int(round(xmax * img_w / scale))
+            y1 = int(round(ymax * img_h / scale))
+            x = max(0, min(img_w - 1, x0))
+            y = max(0, min(img_h - 1, y0))
+            w = max(2, min(img_w - x, x1 - x))
+            h = max(2, min(img_h - y, y1 - y))
+            out.append({
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "text": str(item.get("text") or "").strip()[:160],
+                "zh": str(item.get("zh") or "").strip()[:160],
+                "source": "ai+pixel",
+            })
+            continue
+
         try:
             if "x" in item and "y" in item and "w" in item and "h" in item:
-                x = int(round(float(item["x"])))
-                y = int(round(float(item["y"])))
-                w = int(round(float(item["w"])))
-                h = int(round(float(item["h"])))
+                fx = float(item["x"])
+                fy = float(item["y"])
+                fw = float(item["w"])
+                fh = float(item["h"])
             elif all(k in item for k in ("x0", "y0", "x1", "y1")):
-                x = int(round(float(item["x0"])))
-                y = int(round(float(item["y0"])))
-                w = int(round(float(item["x1"]) - float(item["x0"])))
-                h = int(round(float(item["y1"]) - float(item["y0"])))
+                fx = float(item["x0"])
+                fy = float(item["y0"])
+                fw = float(item["x1"]) - fx
+                fh = float(item["y1"]) - fy
             else:
                 continue
         except (TypeError, ValueError):
             continue
-        if w <= 1 or h <= 1:
+        if fw <= 1 or fh <= 1:
             continue
-        x = max(0, min(img_w - 1, x))
-        y = max(0, min(img_h - 1, y))
-        w = max(2, min(img_w - x, w))
-        h = max(2, min(img_h - y, h))
-        out.append({
-            "x": x,
-            "y": y,
-            "w": w,
-            "h": h,
+        from_xywh_raw.append({
+            "fx": fx,
+            "fy": fy,
+            "fw": fw,
+            "fh": fh,
             "text": str(item.get("text") or "").strip()[:160],
             "zh": str(item.get("zh") or "").strip()[:160],
-            "source": "ai+pixel",
         })
+
+    # If the model returned legacy x/y/w/h, auto-detect if it actually used 0..1000 normalized coords
+    if from_xywh_raw:
+        use_norm1000 = False
+        if arr is not None and (img_w != 1000 or img_h != 1000):
+            def _opaque_hit_rate(norm: bool) -> float:
+                hits = 0
+                for b in from_xywh_raw:
+                    bx = int(round(b["fx"] * img_w / 1000.0)) if norm else int(round(b["fx"]))
+                    by = int(round(b["fy"] * img_h / 1000.0)) if norm else int(round(b["fy"]))
+                    bw = max(2, int(round(b["fw"] * img_w / 1000.0))) if norm else max(2, int(round(b["fw"])))
+                    bh = max(2, int(round(b["fh"] * img_h / 1000.0))) if norm else max(2, int(round(b["fh"])))
+                    bx = max(0, min(img_w - 1, bx))
+                    by = max(0, min(img_h - 1, by))
+                    sub = arr[by : min(img_h, by + bh), bx : min(img_w, bx + bw), 3]
+                    if sub.size > 0 and float(np.mean(sub >= 32)) >= 0.4:
+                        hits += 1
+                return hits / float(len(from_xywh_raw))
+
+            raw_rate = _opaque_hit_rate(False)
+            norm_rate = _opaque_hit_rate(True)
+            if norm_rate >= raw_rate + 0.35:
+                use_norm1000 = True
+
+        for b in from_xywh_raw:
+            x = int(round(b["fx"] * img_w / 1000.0)) if use_norm1000 else int(round(b["fx"]))
+            y = int(round(b["fy"] * img_h / 1000.0)) if use_norm1000 else int(round(b["fy"]))
+            w = int(round(b["fw"] * img_w / 1000.0)) if use_norm1000 else int(round(b["fw"]))
+            h = int(round(b["fh"] * img_h / 1000.0)) if use_norm1000 else int(round(b["fh"]))
+            x = max(0, min(img_w - 1, x))
+            y = max(0, min(img_h - 1, y))
+            w = max(2, min(img_w - x, w))
+            h = max(2, min(img_h - y, h))
+            out.append({
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "text": b["text"],
+                "zh": b["zh"],
+                "source": "ai+pixel",
+            })
+
     return _merge_boxes(out, img_w, img_h)

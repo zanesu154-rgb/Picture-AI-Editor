@@ -824,10 +824,10 @@ async def scan_texture_text(project_id: str, texture_id: str, body: ScanTextBody
                 user_text=prompt,
                 images=images,
             )
-            raw_boxes = parse_llm_text_boxes(resp.text, img_w, img_h)
+            raw_boxes = parse_llm_text_boxes(resp.text, img_w, img_h, arr=arr)
             refined: list[dict[str, Any]] = []
             for b in raw_boxes:
-                tight = refine_text_box_to_pixels(arr, b, pad=1, expand=4)
+                tight = refine_text_box_to_pixels(arr, b, pad=1, expand=6)
                 refined.append({
                     "x": tight["x"],
                     "y": tight["y"],

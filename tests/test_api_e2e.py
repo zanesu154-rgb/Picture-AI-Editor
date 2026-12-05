@@ -289,13 +289,22 @@ def test_auto_scan_text_boxes():
     refined = refine_text_box_to_pixels(arr, {"x": 14, "y": 12, "w": 90, "h": 26})
     assert refined["w"] < 85 and refined["h"] <= 16
 
-    # Parser handles fenced JSON
+    # Parser handles fenced JSON (both legacy x/y/w/h and Gemini-native 0..1000 box_2d [ymin, xmin, ymax, xmax])
     parsed = parse_llm_text_boxes(
         '```json\n[{"x": 18, "y": 16, "w": 60, "h": 12, "text": "CRAFTING", "zh": "合成"}]\n```',
         200,
         120,
     )
     assert len(parsed) == 1 and parsed[0]["text"] == "CRAFTING" and parsed[0]["zh"] == "合成"
+
+    parsed_2d = parse_llm_text_boxes(
+        '[{"box_2d": [250, 100, 270, 200], "text": "Arcane Forge", "zh": "奥术锻炉"}]',
+        1024,
+        512,
+    )
+    assert len(parsed_2d) == 1
+    assert parsed_2d[0]["x"] == 102 and parsed_2d[0]["y"] == 128
+    assert parsed_2d[0]["w"] == 103 and parsed_2d[0]["h"] == 10
 
     # E2E API test: upload PNG in a mini resource pack zip and call POST /scan-text with mode="local"
     png_buf = io.BytesIO()
