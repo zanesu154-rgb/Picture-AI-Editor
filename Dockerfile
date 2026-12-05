@@ -16,7 +16,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PAE_PUBLIC_MODE=1 \
     PORT=8765
 
-RUN pip install --no-cache-dir --upgrade pip && \
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libgl1 libglib2.0-0 && \
+    rm -rf /var/lib/apt/lists/* && \
+    pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir \
       fastapi \
       "uvicorn[standard]" \
@@ -24,7 +27,8 @@ RUN pip install --no-cache-dir --upgrade pip && \
       numpy \
       httpx \
       python-multipart \
-      pydantic
+      pydantic \
+      rapidocr-onnxruntime
 
 COPY backend/ ./backend/
 COPY builtin_assets/ ./builtin_assets/

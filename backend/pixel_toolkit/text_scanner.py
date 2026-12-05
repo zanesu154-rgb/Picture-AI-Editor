@@ -629,4 +629,122 @@ def snap_ai_boxes_to_local_text(
     return _merge_boxes(refined, img_w, img_h)
 
 
+_RAPIDOCR_ENGINE: Any = None
+_RAPIDOCR_CHECKED = False
+
+
+def _get_rapidocr() -> Any | None:
+    """Lazy-load RapidOCR (PaddleOCR v4 ONNX) once per process; returns None if unavailable."""
+    global _RAPIDOCR_ENGINE, _RAPIDOCR_CHECKED
+    if _RAPIDOCR_CHECKED:
+        return _RAPIDOCR_ENGINE
+    _RAPIDOCR_CHECKED = True
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+
+        _RAPIDOCR_ENGINE = RapidOCR(
+            det_thresh=0.25,
+            det_box_thresh=0.45,
+            det_unclip_ratio=1.35,
+        )
+    except Exception:
+        _RAPIDOCR_ENGINE = None
+    return _RAPIDOCR_ENGINE
+
+
+def _is_meaningful_ocr_text(txt: str, score: float) -> bool:
+    """Filter out single-symbol icon/arrow noise while keeping real words/numbers."""
+    s = (txt or "").strip()
+    if not s:
+        return False
+    if len(s) == 1 and not s.isalnum():
+        return False
+    if len(s) == 1 and score < 0.78:
+        return False
+    # Reject strings with no alphanumeric or CJK characters (pure punctuation/symbols)
+    if not any(ch.isalnum() or "\u4e00" <= ch <= "\u9fff" for ch in s):
+        return False
+    return score >= 0.45
+
+
+def detect_text_boxes_ocr(arr: np.ndarray, max_boxes: int = 120) -> tuple[list[dict[str, Any]], str]:
+    """Neural pixel-art text detection via RapidOCR (PaddleOCR v4 DBNet) + pixel-exact snapping.
+
+    Crops out empty transparent margins, splits wide atlases into overlapping tiles, upscales
+    pixel art 3x with NEAREST so 6-9px pixel fonts become crisp 18-27px text for DBNet, maps
+    detections back to original pixel coordinates, and snaps each box tightly onto real glyphs.
+
+    Returns (boxes, engine_name) where engine_name is 'ocr+pixel' or 'local' (fallback).
+    """
+    ocr = _get_rapidocr()
+    if ocr is None:
+        return detect_text_boxes_local(arr, max_boxes=max_boxes), "local"
+
+    from PIL import Image
+
+    img_h, img_w = arr.shape[:2]
+    tiles = build_scan_tiles(arr, max_tile=600, overlap=64)
+    raw_boxes: list[dict[str, Any]] = []
+
+    for tx0, ty0, tx1, ty1 in tiles:
+        tw, th = tx1 - tx0, ty1 - ty0
+        tile_arr = arr[ty0:ty1, tx0:tx1]
+        # Composite transparent background onto neutral matte so transparent edges don't look black
+        alpha = tile_arr[:, :, 3:4].astype(np.float32) / 255.0
+        rgb = tile_arr[:, :, :3].astype(np.float32)
+        matte = np.full_like(rgb, 148.0)
+        comp = np.clip(rgb * alpha + matte * (1.0 - alpha), 0, 255).astype(np.uint8)
+
+        scale = 3 if max(tw, th) <= 640 else 2
+        up_im = Image.fromarray(comp, mode="RGB").resize(
+            (tw * scale, th * scale),
+            Image.Resampling.NEAREST,
+        )
+        try:
+            result, _ = ocr(np.array(up_im))
+        except Exception:
+            continue
+        if not result:
+            continue
+
+        for poly, txt, score in result:
+            try:
+                sc = float(score)
+            except (TypeError, ValueError):
+                sc = 0.0
+            if not _is_meaningful_ocr_text(str(txt), sc):
+                continue
+            xs = [float(p[0]) / scale for p in poly]
+            ys = [float(p[1]) / scale for p in poly]
+            x0 = max(0, min(img_w - 1, tx0 + int(round(min(xs)))))
+            y0 = max(0, min(img_h - 1, ty0 + int(round(min(ys)))))
+            x1 = max(x0 + 2, min(img_w, tx0 + int(round(max(xs)))))
+            y1 = max(y0 + 2, min(img_h, ty0 + int(round(max(ys)))))
+            raw_boxes.append({
+                "x": x0,
+                "y": y0,
+                "w": x1 - x0,
+                "h": y1 - y0,
+                "text": str(txt).strip()[:160],
+                "zh": "",
+                "source": "ocr+pixel",
+            })
+
+    merged = _merge_boxes(raw_boxes, img_w, img_h)
+    refined: list[dict[str, Any]] = []
+    for b in merged[:max_boxes]:
+        tight = refine_text_box_to_pixels(arr, b, pad=1, expand=2, expand_x=6)
+        refined.append({
+            "x": tight["x"],
+            "y": tight["y"],
+            "w": tight["w"],
+            "h": tight["h"],
+            "text": b.get("text", ""),
+            "zh": b.get("zh", ""),
+            "source": "ocr+pixel",
+        })
+    return _merge_boxes(refined, img_w, img_h)[:max_boxes], "ocr+pixel"
+
+
+
 

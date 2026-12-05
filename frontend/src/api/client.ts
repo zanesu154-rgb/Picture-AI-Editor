@@ -717,7 +717,7 @@ export const api = {
         zh?: string;
         source?: string;
       }>;
-      engine: 'ai+pixel' | 'local';
+      engine: 'ai+pixel' | 'ocr+pixel' | 'local';
       image_width: number;
       image_height: number;
       note: string;

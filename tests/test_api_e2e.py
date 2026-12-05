@@ -346,7 +346,7 @@ def test_auto_scan_text_boxes():
             )
             assert r.status_code == 200
             data = r.json()
-            assert data["engine"] == "local"
+            assert data["engine"] in ("ocr+pixel", "local")
             assert len(data["boxes"]) >= 2
         finally:
             client.delete(f"/api/projects/{pid}")
