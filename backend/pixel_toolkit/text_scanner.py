@@ -87,13 +87,15 @@ def refine_text_box_to_pixels(
     arr: np.ndarray,
     box: dict[str, Any],
     pad: int = 1,
-    expand: int = 2,
+    expand: int = 3,
+    expand_x: int | None = None,
 ) -> dict[str, int]:
     """Snap a coarse (x, y, w, h) text box tightly onto actual foreground text pixels.
 
-    Uses the interior median of the box as the true background color (immune to outside page
-    frames) and scales the foreground threshold with the box's peak text contrast so subtle
-    parchment grain and light UI borders are cleanly stripped away.
+    Uses the interior median of the box as the true background color, scales the foreground
+    threshold with the box's peak text contrast (rejecting parchment grain & light borders),
+    and walks horizontally along the same text baseline to capture clipped first/last letters
+    (e.g. trailing 'e'/'s') without pulling in nearby icons or page frames.
     """
     img_h, img_w = arr.shape[:2]
     ox = max(0, min(img_w - 1, int(round(float(box.get("x", 0))))))
@@ -102,11 +104,13 @@ def refine_text_box_to_pixels(
     oh = max(1, min(img_h - oy, int(round(float(box.get("h", 1))))))
     fallback = {"x": ox, "y": oy, "w": ow, "h": oh}
 
-    # Slightly expanded search window (small expand=2 prevents grabbing nearby icons/borders)
-    wx0 = max(0, ox - expand)
-    wy0 = max(0, oy - expand)
-    wx1 = min(img_w, ox + ow + expand)
-    wy1 = min(img_h, oy + oh + expand)
+    ex = expand_x if expand_x is not None else max(expand, 10)
+    ey = expand
+
+    wx0 = max(0, ox - ex)
+    wy0 = max(0, oy - ey)
+    wx1 = min(img_w, ox + ow + ex)
+    wy1 = min(img_h, oy + oh + ey)
     sub = arr[wy0:wy1, wx0:wx1]
     sh, sw = sub.shape[:2]
     if sh < 3 or sw < 3:
@@ -115,8 +119,6 @@ def refine_text_box_to_pixels(
     rgb = sub[:, :, :3].astype(np.float32)
     alpha = sub[:, :, 3]
 
-    # Estimate background from the original box interior (text strokes occupy <30% of a box,
-    # so the interior median is reliably the true parchment/panel background, not an outer border).
     orig_sub = arr[oy : oy + oh, ox : ox + ow]
     orig_alpha = orig_sub[:, :, 3]
     orig_rgb = orig_sub[:, :, :3].astype(np.float32)
@@ -132,8 +134,8 @@ def refine_text_box_to_pixels(
             orig_dist = np.sqrt(np.sum((opaque_orig - bg_rgb) ** 2, axis=1))
             box_mad = float(np.median(orig_dist))
             peak_dist = float(np.percentile(orig_dist, 96))
-            # Scale threshold with actual text contrast so parchment dither & tan borders are excluded
-            thresh = max(30.0, 2.5 * box_mad + 16.0, 0.35 * peak_dist)
+            # Keep full glyph strokes + 1px drop shadow while excluding parchment dither & tan borders
+            thresh = max(28.0, 2.2 * box_mad + 14.0, 0.26 * peak_dist)
             dist = np.sqrt(np.sum((rgb - bg_rgb[None, None, :]) ** 2, axis=2))
             fg_mask = (alpha >= 32) & (dist >= thresh)
 
@@ -146,10 +148,7 @@ def refine_text_box_to_pixels(
     ly1 = oy + oh - wy0
 
     comps = _connected_components(fg_mask, eight_conn=False)
-    kept_x0, kept_y0 = sw, sh
-    kept_x1, kept_y1 = 0, 0
-    kept_any = False
-
+    valid_comps: list[tuple[int, int, int, int, int]] = []
     for cx0, cy0, cx1, cy1, area in comps:
         if area < 2:
             continue
@@ -159,26 +158,54 @@ def refine_text_box_to_pixels(
         # Reject long page-border strips or full-frame lines touching the outer edge of the window
         if touches_outer and (cw >= max(16, int(sw * 0.85)) or ch >= max(16, int(sh * 0.85))):
             continue
-        # Must overlap original box
+        valid_comps.append((cx0, cy0, cx1, cy1, area))
+
+    if not valid_comps:
+        return fallback
+
+    # Phase 1: seed glyphs whose center lies inside the LLM box
+    kept_indices: set[int] = set()
+    for idx, (cx0, cy0, cx1, cy1, _area) in enumerate(valid_comps):
         if cx1 <= lx0 or cx0 >= lx1 or cy1 <= ly0 or cy0 >= ly1:
             continue
-        # Center must lie inside original box (prevents pulling in adjacent icons outside the box)
         ccx = 0.5 * (cx0 + cx1)
         ccy = 0.5 * (cy0 + cy1)
-        if not (lx0 - 1 <= ccx <= lx1 + 1 and ly0 - 1 <= ccy <= ly1 + 1):
-            continue
-        kept_any = True
-        if cx0 < kept_x0:
-            kept_x0 = cx0
-        if cy0 < kept_y0:
-            kept_y0 = cy0
-        if cx1 > kept_x1:
-            kept_x1 = cx1
-        if cy1 > kept_y1:
-            kept_y1 = cy1
+        if lx0 - 1 <= ccx <= lx1 + 1 and ly0 - 1 <= ccy <= ly1 + 1:
+            kept_indices.add(idx)
 
-    if not kept_any:
+    if not kept_indices:
         return fallback
+
+    def _bounds(indices: set[int]) -> tuple[int, int, int, int]:
+        bx0 = min(valid_comps[i][0] for i in indices)
+        by0 = min(valid_comps[i][1] for i in indices)
+        bx1 = max(valid_comps[i][2] for i in indices)
+        by1 = max(valid_comps[i][3] for i in indices)
+        return bx0, by0, bx1, by1
+
+    # Phase 2: walk horizontally along the same text baseline to pull in clipped first/last letters
+    changed = True
+    while changed:
+        changed = False
+        kx0, ky0, kx1, ky1 = _bounds(kept_indices)
+        kh = max(1, ky1 - ky0)
+        for idx, (cx0, cy0, cx1, cy1, _area) in enumerate(valid_comps):
+            if idx in kept_indices:
+                continue
+            cw = cx1 - cx0
+            ch = cy1 - cy0
+            # Only absorb glyph-sized neighbors (not big icons)
+            if ch > max(14, int(kh * 1.45)) or cw > max(16, int(kh * 2.2)):
+                continue
+            v_overlap = min(cy1, ky1) - max(cy0, ky0)
+            if v_overlap < max(2, int(0.4 * min(ch, kh))):
+                continue
+            h_gap = max(0, cx0 - kx1, kx0 - cx1)
+            if h_gap <= 3:
+                kept_indices.add(idx)
+                changed = True
+
+    kept_x0, kept_y0, kept_x1, kept_y1 = _bounds(kept_indices)
 
     nx0 = max(0, wx0 + kept_x0 - pad)
     ny0 = max(0, wy0 + kept_y0 - pad)
@@ -187,8 +214,8 @@ def refine_text_box_to_pixels(
     nw = nx1 - nx0
     nh = ny1 - ny0
 
-    # Sanity guard: don't collapse to tiny speck or blow up larger than original box + small margin
-    if nw < 3 or nh < 3 or (nw * nh) > max(120, int(ow * oh * 1.4)):
+    # Sanity guard: don't collapse to tiny speck or blow up wildly
+    if nw < 3 or nh < 3 or (nw * nh) > max(160, int(ow * oh * 1.8)):
         return fallback
     return {"x": nx0, "y": ny0, "w": nw, "h": nh}
 

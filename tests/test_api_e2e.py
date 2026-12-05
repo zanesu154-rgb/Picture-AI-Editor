@@ -292,6 +292,10 @@ def test_auto_scan_text_boxes():
     refined = refine_text_box_to_pixels(np.array(im_border), {"x": 14, "y": 10, "w": 90, "h": 28})
     assert refined["y"] >= 16 and refined["w"] < 75 and refined["h"] <= 15
 
+    # Box clipped slightly short on the right (missing last letter 'G') expands horizontally to complete the word
+    clipped = refine_text_box_to_pixels(arr, {"x": 19, "y": 17, "w": 38, "h": 13}, pad=1, expand=3, expand_x=12)
+    assert clipped["w"] >= 45
+
     # Parser handles fenced JSON (both legacy x/y/w/h and Gemini-native 0..1000 box_2d [ymin, xmin, ymax, xmax])
     parsed = parse_llm_text_boxes(
         '```json\n[{"x": 18, "y": 16, "w": 60, "h": 12, "text": "CRAFTING", "zh": "合成"}]\n```',
