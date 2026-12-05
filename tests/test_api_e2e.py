@@ -296,6 +296,16 @@ def test_auto_scan_text_boxes():
     clipped = refine_text_box_to_pixels(arr, {"x": 19, "y": 17, "w": 38, "h": 13}, pad=1, expand=3, expand_x=12)
     assert clipped["w"] >= 45
 
+    # Drifted AI box (7px below real text into blank parchment) snaps onto exact local text box
+    from backend.pixel_toolkit.text_scanner import snap_ai_boxes_to_local_text
+
+    snapped = snap_ai_boxes_to_local_text(
+        arr,
+        [{"x": 20, "y": 27, "w": 48, "h": 10, "text": "CRAFTING", "zh": "合成"}],
+    )
+    assert len(snapped) == 1
+    assert snapped[0]["y"] <= 22 and snapped[0]["text"] == "CRAFTING" and snapped[0]["zh"] == "合成"
+
     # Parser handles fenced JSON (both legacy x/y/w/h and Gemini-native 0..1000 box_2d [ymin, xmin, ymax, xmax])
     parsed = parse_llm_text_boxes(
         '```json\n[{"x": 18, "y": 16, "w": 60, "h": 12, "text": "CRAFTING", "zh": "合成"}]\n```',

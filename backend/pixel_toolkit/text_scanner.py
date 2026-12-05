@@ -283,7 +283,7 @@ def detect_text_boxes_local(arr: np.ndarray, max_boxes: int = 80) -> list[dict[s
     # text is printed on opaque parchment/UI panels!
     local_bg = _box_blur_rgb(rgb, alpha, radius=5)
     diff = np.sqrt(np.sum((rgb - local_bg) ** 2, axis=2))
-    fg_mask = opaque & (diff >= 30.0)
+    fg_mask = opaque & (diff >= 26.0)
 
     # If the texture is a sparse transparent text sprite (uniform-colored letters directly on alpha=0),
     # local contrast against opaque neighbors is near zero; include isolated small opaque regions.
@@ -547,3 +547,99 @@ def parse_llm_text_boxes(
             })
 
     return _merge_boxes(out, img_w, img_h)
+
+
+def snap_ai_boxes_to_local_text(
+    arr: np.ndarray,
+    ai_boxes: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Snap AI-predicted semantic text boxes onto pixel-exact local text detections.
+
+    Vision LLMs have high semantic accuracy (ignoring icons/frames) but can drift 4-10px
+    vertically on compact multi-row grids. The offline NumPy detector has 0px coordinate
+    drift on real glyphs. Matching each AI box to its nearest local text box combines
+    AI's semantic filtering with pixel-exact coordinates.
+    """
+    if not ai_boxes:
+        return []
+
+    img_h, img_w = arr.shape[:2]
+    local_boxes = detect_text_boxes_local(arr, max_boxes=300)
+
+    # Pre-score (ai_idx, local_idx) candidate pairs for greedy 1-to-1 matching
+    pairs: list[tuple[float, int, int]] = []
+    for ai_i, ab in enumerate(ai_boxes):
+        ax0, ay0, aw, ah = ab["x"], ab["y"], ab["w"], ab["h"]
+        ax1, ay1 = ax0 + aw, ay0 + ah
+        acx, acy = ax0 + aw * 0.5, ay0 + ah * 0.5
+        max_dy = max(14.0, ah * 1.45)
+
+        for loc_i, lb in enumerate(local_boxes):
+            lx0, ly0, lw, lh = lb["x"], lb["y"], lb["w"], lb["h"]
+            lx1, ly1 = lx0 + lw, ly0 + lh
+            lcx, lcy = lx0 + lw * 0.5, ly0 + lh * 0.5
+
+            dy = abs(lcy - acy)
+            if dy > max_dy:
+                continue
+            # Require horizontal overlap or small horizontal gap, and compatible width
+            h_gap = max(0, lx0 - ax1, ax0 - lx1)
+            if h_gap > 8:
+                continue
+            if lw > aw * 2.2 + 18 or aw > lw * 3.0 + 24:
+                continue
+            # Prefer close vertical + horizontal center alignment
+            dx = abs(lcx - acx)
+            score = dy * 1.6 + dx * 0.6 + h_gap * 2.0
+            pairs.append((score, ai_i, loc_i))
+
+    pairs.sort(key=lambda t: t[0])
+    matched_local_for_ai: dict[int, list[int]] = {}
+    used_locals: set[int] = set()
+
+    # Pass 1: greedy 1-to-1 best match so adjacent compact rows never steal each other's text
+    for _score, ai_i, loc_i in pairs:
+        if ai_i in matched_local_for_ai or loc_i in used_locals:
+            continue
+        matched_local_for_ai[ai_i] = [loc_i]
+        used_locals.add(loc_i)
+
+    # Pass 2: if a tall AI box (multi-line title, h >= 18) covers additional unused local lines inside it, union them
+    for ai_i, ab in enumerate(ai_boxes):
+        if ab["h"] < 18:
+            continue
+        ax0, ay0, ax1, ay1 = ab["x"], ab["y"], ab["x"] + ab["w"], ab["y"] + ab["h"]
+        for loc_i, lb in enumerate(local_boxes):
+            if loc_i in used_locals:
+                continue
+            lcx = lb["x"] + lb["w"] * 0.5
+            lcy = lb["y"] + lb["h"] * 0.5
+            if ax0 - 4 <= lcx <= ax1 + 4 and ay0 - 3 <= lcy <= ay1 + 3:
+                matched_local_for_ai.setdefault(ai_i, []).append(loc_i)
+                used_locals.add(loc_i)
+
+    refined: list[dict[str, Any]] = []
+    for ai_i, ab in enumerate(ai_boxes):
+        loc_ids = matched_local_for_ai.get(ai_i)
+        if loc_ids:
+            x0 = min(local_boxes[i]["x"] for i in loc_ids)
+            y0 = min(local_boxes[i]["y"] for i in loc_ids)
+            x1 = max(local_boxes[i]["x"] + local_boxes[i]["w"] for i in loc_ids)
+            y1 = max(local_boxes[i]["y"] + local_boxes[i]["h"] for i in loc_ids)
+            # Re-check tight bounds (keeps 1px pad)
+            snapped = {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
+        else:
+            snapped = refine_text_box_to_pixels(arr, ab, pad=1, expand=3, expand_x=10)
+
+        refined.append({
+            "x": snapped["x"],
+            "y": snapped["y"],
+            "w": snapped["w"],
+            "h": snapped["h"],
+            "text": ab.get("text", ""),
+            "zh": ab.get("zh", ""),
+            "source": "ai+pixel",
+        })
+
+    return _merge_boxes(refined, img_w, img_h)
+

@@ -27,7 +27,7 @@ from backend.pixel_toolkit.engine import load_image
 from backend.pixel_toolkit.text_scanner import (
     detect_text_boxes_local,
     parse_llm_text_boxes,
-    refine_text_box_to_pixels,
+    snap_ai_boxes_to_local_text,
 )
 from backend.routers.settings import get_active_llm_profile
 from backend.routers.skills import get_enabled_skills
@@ -825,18 +825,7 @@ async def scan_texture_text(project_id: str, texture_id: str, body: ScanTextBody
                 images=images,
             )
             raw_boxes = parse_llm_text_boxes(resp.text, img_w, img_h, arr=arr)
-            refined: list[dict[str, Any]] = []
-            for b in raw_boxes:
-                tight = refine_text_box_to_pixels(arr, b, pad=1, expand=3, expand_x=10)
-                refined.append({
-                    "x": tight["x"],
-                    "y": tight["y"],
-                    "w": tight["w"],
-                    "h": tight["h"],
-                    "text": b.get("text", ""),
-                    "zh": b.get("zh", ""),
-                    "source": "ai+pixel",
-                })
+            refined = snap_ai_boxes_to_local_text(arr, raw_boxes)
             return {
                 "boxes": refined,
                 "engine": "ai+pixel",
